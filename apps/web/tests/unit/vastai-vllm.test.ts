@@ -662,24 +662,120 @@ describe("vast.ai offer picking", () => {
     expect(reported).toEqual([{ machineId: 111, outcome: "failure" }]);
   });
 
-  it("says which port should have been published when a running instance has none", async () => {
+  it("accepts a provider mapping that appears after the old missing-port timeout", async () => {
+    let clock = 0;
+    let polls = 0;
     const fake = {
-      // Exactly the state observed on a real rental: the container is up and the
-      // model downloads, but vast.ai reports no published ports.
       async getInstance() {
-        return { id: 7, actual_status: "running", public_ipaddr: "203.0.113.9", ports: null };
+        polls += 1;
+        return {
+          id: 7,
+          actual_status: "running",
+          public_ipaddr: "203.0.113.201",
+          ports:
+            polls <= 5
+              ? null
+              : { "8000/tcp": [{ HostIp: "0.0.0.0", HostPort: "61490" }] }
+        };
       }
     } as unknown as VastAiClient;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url !== "http://203.0.113.201:61490/v1/chat/completions") {
+        throw new Error(`Unexpected inference endpoint: ${url}`);
+      }
+
+      return new Response(
+        JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }),
+        { status: 200 }
+      );
+    });
 
     const provider = createVastComputeProvider({
       getApiKey: async () => "key",
       getParameterCount: async () => 7.6e9,
       clientFactory: () => fake,
-      missingPortTimeoutMs: 0,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      pollIntervalMs: 30_000,
+      now: () => clock,
+      pause: async (ms: number) => {
+        clock += ms;
+      }
+    });
+
+    const statuses: string[] = [];
+    await provider.waitUntilReady(7, 5 * 60_000, (update) => statuses.push(update.status));
+
+    expect(clock).toBeGreaterThan(90_000);
+    expect(statuses).toContain("serving");
+    expect(provider.resolveEndpoint(7)).toEqual({ host: "203.0.113.201", port: 61490 });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "http://203.0.113.201:61490/v1/chat/completions",
+      expect.anything()
+    );
+  });
+
+  it("reports missing-mapping boot progress without timing out on the old port threshold", async () => {
+    let clock = 0;
+    const fake = {
+      async getInstance() {
+        return { id: 13, actual_status: "running", public_ipaddr: "203.0.113.13", ports: null };
+      },
+      async getInstanceLogs() {
+        return `llama_model_loader: downloading model… ${Math.floor(clock / 30_000)}%`;
+      }
+    } as unknown as VastAiClient;
+    const provider = createVastComputeProvider({
+      getApiKey: async () => "key",
+      getParameterCount: async () => 7.6e9,
+      clientFactory: () => fake,
+      pollIntervalMs: 30_000,
+      logIntervalMs: 30_000,
+      progressIntervalMs: 30_000,
+      phaseReportIntervalMs: 30_000,
+      runningQuietWindowMs: 10 * 60_000,
+      readyTimeoutMs: 60_000,
+      now: () => clock,
+      pause: async (ms: number) => {
+        clock += ms;
+        if (clock > 120_000) {
+          throw new Error("test-stop");
+        }
+      }
+    });
+
+    const messages: Array<string | null> = [];
+    const statuses: string[] = [];
+    await expect(
+      provider.waitUntilReady(13, 5 * 60_000, (update) => {
+        messages.push(update.message);
+        statuses.push(update.status);
+      })
+    ).rejects.toThrow("test-stop");
+
+    expect(clock).toBeGreaterThan(90_000);
+    expect(messages.some((message) => message?.includes("downloading the model"))).toBe(true);
+    expect(statuses).toContain("ceiling");
+  });
+
+  it("honors fatal log evidence while no port mapping is reported", async () => {
+    const fake = {
+      async getInstance() {
+        return { id: 14, actual_status: "running", public_ipaddr: "203.0.113.14", ports: null };
+      },
+      async getInstanceLogs() {
+        return "Engine core initialization failed";
+      }
+    } as unknown as VastAiClient;
+    const provider = createVastComputeProvider({
+      getApiKey: async () => "key",
+      getParameterCount: async () => 7.6e9,
+      clientFactory: () => fake,
       pollIntervalMs: 5
     });
 
-    await expect(provider.waitUntilReady(7, 5_000)).rejects.toThrow(/published no port for 8000/);
+    await expect(provider.waitUntilReady(14, 5_000)).rejects.toMatchObject({
+      releaseReason: "model_load_failed"
+    });
   });
 
   it("keeps waiting past the old 20-minute mark while a started container downloads", async () => {

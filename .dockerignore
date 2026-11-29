@@ -8,6 +8,8 @@ node_modules
 **/.vscode
 **/coverage
 **/*.log
+*.log*
+.env*
 var
 apps/desktop
 !apps/desktop/package.json

@@ -44,7 +44,7 @@ Notes:
 | `gpu_unsupported` | Compute capability below the engine floor | no | "This GPU cannot run the engine." |
 | `engine_crashed` | Engine core died after starting | yes | "The engine stopped while starting." |
 | `image_pull_failed` | Image could not be pulled | yes | "The container image could not be pulled." |
-| `port_not_published` | Serving inside, unreachable outside | yes | "The host did not publish the port." |
+| `port_not_published` | No available provider-reported endpoint can be verified; one missing mapping field is not sufficient evidence | yes | "The host did not publish a reachable model port." |
 | `instance_gone` | Instance exited/removed/never visible | yes | "The machine went away." |
 | `no_progress` | No progress for the quiet window | yes | "The machine stopped making progress." |
 | `ceiling_reached` | Ceiling crossed (report only, no release) | no — the run continues | "Not ready yet — this has taken longer than the disclosed ceiling." |

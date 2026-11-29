@@ -48,6 +48,12 @@ describe("classifyFatal", () => {
     ).toBeNull();
   });
 
+  it("does not infer a public-port failure from an internal listening log", () => {
+    expect(
+      classifyFatal("server_on_li: listening on http://0.0.0.0:8000", null)
+    ).toBeNull();
+  });
+
   it("reads the run's own log too, not only the container tail", () => {
     expect(classifyFatal(null, "The container could not start: failed to pull image")?.reason).toBe(
       "image_pull_failed"

@@ -20,7 +20,7 @@ const LISTENING_LOG = [
 ].join("\n");
 
 describe("silent model server", () => {
-  it("blames the host when the container is listening but the port never answers", async () => {
+  it("keeps the diagnosis unresolved when the container listens but mapping is absent", async () => {
     const message = await describeSilentServer(
       clientWithLogs(LISTENING_LOG),
       1,
@@ -28,7 +28,9 @@ describe("silent model server", () => {
     );
 
     expect(message).toContain("running inside the container");
-    expect(message).toContain("not publishing port 8000");
+    expect(message).toContain("endpoint could not be verified");
+    expect(message).not.toContain("not publishing port 8000");
+    expect(message).not.toContain("GPU was released");
   });
 
   it("stays neutral while the model is still loading", async () => {
