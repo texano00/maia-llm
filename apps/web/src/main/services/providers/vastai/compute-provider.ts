@@ -103,8 +103,6 @@ export interface VastComputeProviderOptions {
    * exited is otherwise indistinguishable from "still loading".
    */
   aliveCheckIntervalMs?: number;
-  /** How long a running container may stay portless before it is reported as broken. */
-  missingPortTimeoutMs?: number;
   /**
    * How long a fresh instance may report no status at all.
    *
@@ -377,7 +375,6 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
       const logIntervalMs = options.logIntervalMs ?? 20_000;
       const logFetchTimeoutMs = options.logFetchTimeoutMs ?? 5_000;
       const aliveCheckIntervalMs = options.aliveCheckIntervalMs ?? 15_000;
-      const missingPortTimeoutMs = options.missingPortTimeoutMs ?? 90_000;
       const unknownStatusTimeoutMs = options.unknownStatusTimeoutMs ?? 12 * 60_000;
       // Reports on the run card's own scale: the card calls a phase older than a
       // minute "not current", so an unreported-but-alive boot looks stalled.
@@ -407,7 +404,6 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
       };
       let ceilingReportedAt: number | null = null;
       let unknownSince: number | null = null;
-      let runningWithoutPortSince: number | null = null;
       // The engine's own sentence from a probe that was answered but not served.
       let engineDetail: string | null = null;
       let lastPhaseReportAt = 0;
@@ -445,6 +441,44 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
         const fatal = classifyFatal(log, null);
         if (fatal) {
           throw new InstanceStartError(fatal.detail, instanceId, fatal.reason);
+        }
+      };
+
+      const inspectLogIfDue = async (elapsedMs: number): Promise<void> => {
+        if (elapsedMs - lastLogAt < logIntervalMs) {
+          return;
+        }
+
+        lastLogAt = elapsedMs;
+        const reading = api.getInstanceLogs
+          ? api.getInstanceLogs(instanceId, { tail: 80 }).catch(() => null)
+          : Promise.resolve(null);
+
+        const log = await Promise.race([
+          reading,
+          new Promise<null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), logFetchTimeoutMs);
+            timer.unref?.();
+          })
+        ]);
+        inspectLog(log);
+      };
+
+      const reportCeilingIfDue = (): void => {
+        const pastCeiling = now() - startedAt >= ceiling;
+        const reminderDue =
+          ceilingReportedAt !== null && now() - ceilingReportedAt >= reminderIntervalMs;
+        if ((pastCeiling && ceilingReportedAt === null) || reminderDue) {
+          ceilingReportedAt = now();
+          onProgress?.({
+            status: "ceiling",
+            message: describeCeiling({
+              elapsedMs: now() - startedAt,
+              ceilingMs: ceiling,
+              phase: describePhase()
+            }),
+            elapsedMs: now() - startedAt
+          });
         }
       };
 
@@ -525,25 +559,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
             // errors, and never decide anything from elapsed time alone.
             for (;;) {
               const elapsedMs = now() - startedAt;
-
-              if (elapsedMs - lastLogAt >= logIntervalMs) {
-                lastLogAt = elapsedMs;
-                const reading = api.getInstanceLogs
-                  ? api.getInstanceLogs(instanceId, { tail: 80 }).catch(() => null)
-                  : Promise.resolve(null);
-
-                // A log read must never be what delays the probe: vast.ai builds
-                // the log on demand and can take a minute. The read keeps going
-                // in the background; this iteration just does not wait for it.
-                const log = await Promise.race([
-                  reading,
-                  new Promise<null>((resolve) => {
-                    const timer = setTimeout(() => resolve(null), logFetchTimeoutMs);
-                    timer.unref?.();
-                  })
-                ]);
-                inspectLog(log);
-              }
+              await inspectLogIfDue(elapsedMs);
 
               const probe = await probeInference({
                 baseUrl: endpoint,
@@ -624,21 +640,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
 
               // The ceiling is reported, never acted on: the person decides
               // whether the wait is still worth its cost (FR-037).
-              const pastCeiling = now() - startedAt >= ceiling;
-              const reminderDue =
-                ceilingReportedAt !== null && now() - ceilingReportedAt >= reminderIntervalMs;
-              if ((pastCeiling && ceilingReportedAt === null) || reminderDue) {
-                ceilingReportedAt = now();
-                onProgress?.({
-                  status: "ceiling",
-                  message: describeCeiling({
-                    elapsedMs: now() - startedAt,
-                    ceilingMs: ceiling,
-                    phase: describePhase()
-                  }),
-                  elapsedMs: now() - startedAt
-                });
-              }
+              reportCeilingIfDue();
 
               if (now() - lastReportAt >= progressIntervalMs) {
                 lastReportAt = now();
@@ -653,19 +655,42 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
             }
           }
 
-          // Running with no port means the Docker mapping never applied — the
-          // model is up but unreachable, which looks like "nothing happened".
-          runningWithoutPortSince ??= now();
-          if (now() - runningWithoutPortSince > missingPortTimeoutMs) {
+          // A missing provider mapping is unresolved metadata, not evidence that
+          // the model is unreachable. Keep observing logs and terminal signals.
+          const elapsedMs = now() - startedAt;
+          await inspectLogIfDue(elapsedMs);
+
+          if (now() - lastPhaseReportAt >= phaseReportIntervalMs) {
+            lastPhaseReportAt = now();
+            const message = describePhase() || engineDetail;
+            if (message) {
+              onProgress?.({ status: "starting", message, elapsedMs: now() - startedAt });
+            }
+          }
+
+          if (now() - lastProgressAt > runningQuietWindowMs) {
             throw new InstanceStartTimeoutError(
-              "The container is running but vast.ai published no port for 8000, so the model cannot be reached. The Docker port mapping did not apply to this instance.",
+              `The machine made no progress for ${Math.round(runningQuietWindowMs / 60_000)} min${
+                phase ? ` (last: ${phase})` : ""
+              }. The GPU was released.`,
               instanceId,
-              "port_not_published"
+              "no_progress"
             );
           }
-        } else {
-          runningWithoutPortSince = null;
 
+          // A missing mapping does not change the existing cost-awareness
+          // reminders; the ceiling informs the person but never ends the wait.
+          reportCeilingIfDue();
+
+          if (now() - lastReportAt >= progressIntervalMs) {
+            lastReportAt = now();
+            onProgress?.({
+              status: "starting",
+              message: describePhase(),
+              elapsedMs: now() - startedAt
+            });
+          }
+        } else {
           // A host that never even starts the container is not slow, it is
           // stuck: say so instead of waiting out the quiet window in silence.
           if (!containerStarted && now() - lastProgressAt > quietWindowMs) {
@@ -724,18 +749,13 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
 export { stripAnsi, summarizeBootLog } from "../../sessions/boot-log";
 
 /**
- * Why the endpoint never answered, told apart by the container's own log.
- *
- * "Still loading" and "listening inside the container but unreachable from
- * here" look identical to an HTTP probe and have nothing to do with each other:
- * the first is patience, the second is a host that does not publish the port
- * (vast.ai shows such an instance as *running, but no web interface*). Naming
- * the difference is what stops the next person from re-renting the same host.
+ * Adds container evidence to an unresolved endpoint without treating a
+ * listening log as proof that the provider failed to publish a public port.
  */
 export async function describeSilentServer(
   api: VastAiClient,
   instanceId: number,
-  endpoint: string
+  _endpoint: string
 ): Promise<string> {
   let logs: string | null = null;
   try {
@@ -745,10 +765,10 @@ export async function describeSilentServer(
   }
 
   if (logs && /listening on https?:\/\//i.test(stripAnsi(logs))) {
-    return `The model server is running inside the container, but ${endpoint} never answered from here: the host is not publishing port 8000 to the internet. The GPU was released — another host is needed.`;
+    return "The model server is running inside the container, but the public endpoint could not be verified. The listening log alone does not establish that the host failed to publish port 8000 or that the GPU should be released.";
   }
 
-  return "The model server did not become ready in time. The GPU was released — a cold start can take several minutes when the host is slow.";
+  return "The model server did not become ready in time. The public endpoint remains unverified.";
 }
 
 function sleep(ms: number): Promise<void> {

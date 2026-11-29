@@ -67,6 +67,13 @@ Evaluated top to bottom, first match wins:
 Progress signals, in order of reliability: container-log percentage increase,
 container-log tail change, provider status/message change.
 
+An absent, delayed, or malformed provider port mapping is not itself an
+`ended` verdict and MUST NOT be reported as `port_not_published`. A container
+log saying that the model is listening proves only its internal state; it does
+not prove that the public endpoint is unavailable. Keep observing the provider
+and boot evidence until inference succeeds or another named terminal condition
+is confirmed.
+
 ## 3. Inference probe
 
 ```http
@@ -116,8 +123,8 @@ orchestrator's retry loop is unchanged; the reason travels on the error as
 - `unit/readiness.test.ts`: each ordering step, transient tolerance, progress
   from a percent-only log, ceiling emitted once, reminder interval, abort.
 - `integration/provisioning-timeline.test.ts`: 75-minute healthy boot, fatal at
-  minute 3, flapping `offline`, never-published port, ceiling crossing then
-  serving, stop mid-boot.
+  minute 3, flapping `offline`, missing mapping beyond the former port timeout
+  while progress continues, ceiling crossing then serving, stop mid-boot.
 
 ## 7. What may be logged (Principle I)
 
