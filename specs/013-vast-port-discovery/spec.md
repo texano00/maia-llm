@@ -1,6 +1,6 @@
 # Feature Specification: Vast.ai Port Discovery
 
-**Feature Branch**: `012-vast-port-discovery`
+**Feature Branch**: `013-vast-port-discovery`
 
 **Created**: 2026-11-29
 

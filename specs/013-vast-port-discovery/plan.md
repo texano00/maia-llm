@@ -1,8 +1,8 @@
 # Implementation Plan: Vast.ai Port Discovery
 
-**Branch**: `012-vast-port-discovery` | **Date**: 2026-11-29 | **Spec**: [spec.md](./spec.md)
+**Branch**: `013-vast-port-discovery` | **Date**: 2026-11-29 | **Spec**: [spec.md](./spec.md)
 
-**Input**: Feature specification from `specs/012-vast-port-discovery/spec.md`
+**Input**: Feature specification from `specs/013-vast-port-discovery/spec.md`
 
 ## Summary
 
@@ -48,7 +48,7 @@ No constitution gate failures.
 ### Documentation (this feature)
 
 ```text
-specs/012-vast-port-discovery/
+specs/013-vast-port-discovery/
 ├── plan.md
 ├── research.md
 ├── data-model.md

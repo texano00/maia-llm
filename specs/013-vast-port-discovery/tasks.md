@@ -6,7 +6,7 @@ description: "Implementation tasks for Vast.ai Port Discovery"
 
 # Tasks: Vast.ai Port Discovery
 
-**Input**: Design documents from `specs/012-vast-port-discovery/`
+**Input**: Design documents from `specs/013-vast-port-discovery/`
 
 **Prerequisites**: [plan.md](./plan.md), [spec.md](./spec.md), [research.md](./research.md), [data-model.md](./data-model.md), [contracts/](./contracts/), [quickstart.md](./quickstart.md)
 
@@ -74,7 +74,7 @@ No new foundational infrastructure is required. Existing endpoint resolution, in
 
 **Purpose**: Validate the complete change and the documented scenarios.
 
-- [X] T007 Run the focused provider and diagnostic suites from `specs/012-vast-port-discovery/quickstart.md` (`npx vitest run apps/web/tests/unit/vastai-vllm.test.ts apps/web/tests/unit/silent-server.test.ts`) and run `npm run typecheck` from the repository root; resolve any failures in the changed files.
+- [X] T007 Run the focused provider and diagnostic suites from `specs/013-vast-port-discovery/quickstart.md` (`npx vitest run apps/web/tests/unit/vastai-vllm.test.ts apps/web/tests/unit/silent-server.test.ts`) and run `npm run typecheck` from the repository root; resolve any failures in the changed files.
 
 ---
 
