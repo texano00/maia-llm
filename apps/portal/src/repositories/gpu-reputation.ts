@@ -1,4 +1,5 @@
 import type { SqlDatabase } from "../db/database.js";
+import type { FailureReason } from "../gpu-insights-contract.js";
 import type { GpuOutcome, GpuStatus } from "../reputation-contract.js";
 
 /** Current verdict for a physical host, as stored in `gpu_machines`. */
@@ -10,7 +11,7 @@ export interface GpuMachineRecord {
   failures: number;
   lastSuccessAt: string | null;
   lastFailureAt: string | null;
-  lastError: string | null;
+  lastError: null;
   updatedAt: string;
 }
 
@@ -21,7 +22,9 @@ export interface GpuReportRecord {
   outcome: GpuOutcome;
   gpuName: string;
   offerId: number | null;
-  error: string | null;
+  error: null;
+  failureReason: FailureReason | null;
+  elapsedMs: number | null;
   reportedAt: string;
 }
 
@@ -49,7 +52,7 @@ export interface GpuReputationRepository {
 const COLUMNS = `machine_id, gpu_name, status, successes, failures,
   last_success_at, last_failure_at, last_error, updated_at`;
 
-const REPORT_COLUMNS = `id, machine_id, outcome, gpu_name, offer_id, error, reported_at`;
+const REPORT_COLUMNS = `id, machine_id, outcome, gpu_name, offer_id, error, failure_reason, elapsed_ms, reported_at`;
 
 function toMachine(row: Record<string, unknown>): GpuMachineRecord {
   return {
@@ -60,7 +63,7 @@ function toMachine(row: Record<string, unknown>): GpuMachineRecord {
     failures: Number(row.failures),
     lastSuccessAt: row.last_success_at === null ? null : String(row.last_success_at),
     lastFailureAt: row.last_failure_at === null ? null : String(row.last_failure_at),
-    lastError: row.last_error === null ? null : String(row.last_error),
+    lastError: null,
     updatedAt: String(row.updated_at),
   };
 }
@@ -72,7 +75,10 @@ function toReport(row: Record<string, unknown>): GpuReportRecord {
     outcome: String(row.outcome) as GpuOutcome,
     gpuName: String(row.gpu_name),
     offerId: row.offer_id === null ? null : Number(row.offer_id),
-    error: row.error === null ? null : String(row.error),
+    error: null,
+    failureReason:
+      row.failure_reason === null ? null : (String(row.failure_reason) as FailureReason),
+    elapsedMs: row.elapsed_ms === null ? null : Number(row.elapsed_ms),
     reportedAt: String(row.reported_at),
   };
 }
@@ -148,14 +154,17 @@ export function createGpuReputationRepository(db: SqlDatabase): GpuReputationRep
 
     async appendReport(report) {
       await db.execute(
-        `INSERT INTO gpu_reports (machine_id, outcome, gpu_name, offer_id, error, reported_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO gpu_reports
+         (machine_id, outcome, gpu_name, offer_id, error, failure_reason, elapsed_ms, reported_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           report.machineId,
           report.outcome,
           report.gpuName,
           report.offerId,
-          report.error,
+          null,
+          report.failureReason,
+          report.elapsedMs,
           report.reportedAt,
         ],
       );

@@ -85,7 +85,7 @@ export class GpuReputationService {
       record.status = "unstable";
       record.failures += 1;
       record.lastFailureAt = now;
-      record.lastError = report.error ?? "The GPU could not start";
+      record.lastError = null;
     }
 
     const history: NewGpuReport = {
@@ -93,7 +93,9 @@ export class GpuReputationService {
       outcome: report.outcome,
       gpuName: report.gpuName,
       offerId: report.offerId ?? null,
-      error: report.outcome === "failure" ? (report.error ?? null) : null,
+      error: null,
+      failureReason: report.outcome === "failure" ? report.failureReason : null,
+      elapsedMs: report.outcome === "failure" ? report.elapsedMs : null,
       reportedAt: now,
     };
 
@@ -119,7 +121,7 @@ export class GpuReputationService {
       failures: existing?.failures ?? 0,
       lastSuccessAt: input.status === "good" ? now : (existing?.lastSuccessAt ?? null),
       lastFailureAt: input.status === "unstable" ? now : (existing?.lastFailureAt ?? null),
-      lastError: input.status === "unstable" ? (input.note ?? existing?.lastError ?? null) : null,
+      lastError: null,
       updatedAt: now,
     };
 
@@ -129,6 +131,30 @@ export class GpuReputationService {
 
   async remove(machineId: number): Promise<boolean> {
     return this.repository.remove(machineId);
+  }
+
+  async clearQuarantine(
+    machineId: number,
+  ): Promise<{ machine: GpuReputation; cleared: boolean } | null> {
+    const existing = await this.repository.find(machineId);
+    if (!existing) {
+      return null;
+    }
+
+    const effective = this.withEffectiveStatus(existing);
+    if (effective.status !== "unstable") {
+      return { machine: effective, cleared: false };
+    }
+
+    const record: GpuMachineRecord = {
+      ...existing,
+      status: "unknown",
+      lastError: null,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    await this.repository.save(record);
+
+    return { machine: this.withEffectiveStatus(record), cleared: true };
   }
 
   async count(): Promise<number> {

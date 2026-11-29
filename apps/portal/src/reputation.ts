@@ -17,6 +17,32 @@ const limitSchema = (raw: unknown, fallback: number, max = 1_000): number => {
   return Number.isFinite(value) ? Math.min(Math.max(Math.trunc(value), 1), max) : fallback;
 };
 
+function normalizeLegacyGpuReport(body: unknown): unknown {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return body;
+  }
+
+  const record = body as Record<string, unknown>;
+  if (!Object.hasOwn(record, "error")) {
+    return body;
+  }
+
+  const { error, ...normalized } = record;
+  if (typeof error !== "string" || error.length > 600) {
+    return body;
+  }
+
+  if (normalized.outcome === "failure" && normalized.failureReason === undefined) {
+    return {
+      ...normalized,
+      failureReason: "other_startup_failure",
+      elapsedMs: null,
+    };
+  }
+
+  return normalized;
+}
+
 /**
  * Public GPU reputation API: the shared memory of which vast.ai machines start
  * reliably. Any Maia LLM workspace reads it before renting and reports back
@@ -80,7 +106,7 @@ export function registerReputationRoutes(
       return reply.status(400).send({ error: "invalid_machine_id" });
     }
 
-    const parsed = gpuReportSchema.safeParse(request.body);
+    const parsed = gpuReportSchema.safeParse(normalizeLegacyGpuReport(request.body));
     if (!parsed.success) {
       return reply.status(400).send({ error: "invalid_payload" });
     }

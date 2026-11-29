@@ -20,6 +20,7 @@ export const defaultAppSettings: AppSettings = {
   diagnosticsUrl: DEFAULT_DIAGNOSTICS_URL,
   gpuFilters: DEFAULT_GPU_FILTERS,
   gpuStartupRetries: DEFAULT_GPU_STARTUP_RETRIES,
+  gpuPerformanceContribution: false,
   usageReporting: true,
   walletWarnThresholdMicroUsd: 2_000_000,
   catalogueSupportedOnly: true,
@@ -48,7 +49,7 @@ const SCOPE_FIELDS: Record<
   appearance: ["appearance"],
   catalogue: ["catalogueMode"],
   chat: ["studentMode", "historyOpen", "lastConversationId"],
-  gpu: ["gpuFilters", "gpuStartupRetries"],
+  gpu: ["gpuFilters", "gpuStartupRetries", "gpuPerformanceContribution"],
   telemetry: ["usageReporting", "walletWarnThresholdMicroUsd", "installationId"],
   onboarding: [
     "onboardingCompleted",

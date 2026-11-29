@@ -5,24 +5,25 @@ import { seedAccount } from "../helpers/accounts";
 import {
   SessionOrchestrator,
   type ComputeOffer,
-  type ComputeProvider
+  type ComputeProvider,
 } from "../../src/main/services/sessions/orchestrator";
 import { SessionStore } from "../../src/main/services/sessions/store";
 import { createMockInference } from "../../src/main/services/providers/mock-runtime";
 
 const offer: ComputeOffer = {
   offerId: 7,
+  machineId: 31,
   gpuName: "A100 PCIE",
   gpuRamGb: 80,
   hourlyRateMicroUsd: 870_000,
   expectedWaitMinutes: 2,
-  simulated: true
+  simulated: true,
 };
 
 const OOM_LOG = [
   "INFO 11-07 10:34:09 model_runner.py:1010] Loading model weights took 11.84 GB",
   "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 58.00 GiB (GPU 0; 79.25 GiB total capacity)",
-  'RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}'
+  "RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}",
 ].join("\n");
 
 describe("provisioning failures", () => {
@@ -58,8 +59,10 @@ describe("provisioning failures", () => {
       async waitUntilReady(instanceId) {
         if (instanceId === 1) {
           throw Object.assign(
-            new Error('The model container stopped while loading the model (vast.ai reported "exited").'),
-            { name: "InstanceStartTimeoutError" }
+            new Error(
+              'The model container stopped while loading the model (vast.ai reported "exited").',
+            ),
+            { name: "InstanceStartTimeoutError" },
           );
         }
       },
@@ -74,7 +77,7 @@ describe("provisioning failures", () => {
       },
       isUnrecoverable() {
         return false;
-      }
+      },
     };
 
     const orchestrator = new SessionOrchestrator({
@@ -84,10 +87,12 @@ describe("provisioning failures", () => {
       idleTimeoutMinutes: 10,
       now: () => clock,
       startupRetries: () => 1,
-      reportFailure: (event) => reports.push(event)
+      reportFailure: (event) => reports.push(event),
     });
 
-    const estimate = await orchestrator.createEstimate("huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF");
+    const estimate = await orchestrator.createEstimate(
+      "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+    );
     const session = await orchestrator.start({ estimateId: estimate.id, confirmEstimate: true });
     await orchestrator.awaitProvisioning(session.id);
 
@@ -103,7 +108,7 @@ describe("provisioning failures", () => {
       gpuName: "A100 PCIE",
       attempt: 1,
       attemptsTotal: 2,
-      contextScale: 0.5
+      contextScale: 0.5,
     });
     expect(reports[0]?.rootCause).toContain("torch.OutOfMemoryError");
     expect(reports[0]?.memoryNote).toMatch(/out of memory/i);
@@ -125,7 +130,7 @@ describe("provisioning failures", () => {
       },
       async waitUntilReady() {
         throw Object.assign(new Error("The model container stopped while loading the model."), {
-          name: "InstanceStartTimeoutError"
+          name: "InstanceStartTimeoutError",
         });
       },
       async getInstanceLogs() {
@@ -137,7 +142,7 @@ describe("provisioning failures", () => {
       },
       isUnrecoverable() {
         return false;
-      }
+      },
     };
 
     const orchestrator = new SessionOrchestrator({
@@ -147,7 +152,7 @@ describe("provisioning failures", () => {
       idleTimeoutMinutes: 10,
       now: () => clock,
       startupRetries: () => 0,
-      reportFailure: (event) => reports.push(event)
+      reportFailure: (event) => reports.push(event),
     });
 
     const estimate = await orchestrator.createEstimate("org/model");
@@ -159,8 +164,132 @@ describe("provisioning failures", () => {
     expect(reports).toHaveLength(2);
     expect(reports.at(-1)).toMatchObject({
       stage: "startup",
-      errorClass: "StartupFailure"
+      errorClass: "StartupFailure",
     });
     expect(reports.at(-1)?.errorMessage).toMatch(/max seq len/i);
   });
+
+  it("reports a non-running timeout before retrying and excludes the failed machine", async () => {
+    const calls: string[] = [];
+    const outcomes: Array<Record<string, unknown>> = [];
+    const offerRequests: Array<{ excludeMachineIds?: number[] }> = [];
+    let created = 0;
+    const compute: ComputeProvider = {
+      async findOffer(request) {
+        calls.push("findOffer");
+        offerRequests.push(request);
+        return request.excludeMachineIds?.includes(31)
+          ? { ...offer, offerId: 8, machineId: 32, gpuName: "RTX 4090" }
+          : offer;
+      },
+      async createInstance() {
+        created += 1;
+        return { instanceId: created };
+      },
+      async waitUntilReady(instanceId) {
+        if (instanceId === 1) {
+          throw Object.assign(new Error("Vast.ai lifecycle remained not running."), {
+            name: "InstanceStartTimeoutError",
+            failureReason: "not_running_timeout",
+            elapsedMs: 900_000,
+          });
+        }
+      },
+      async destroyInstance() {
+        calls.push("release");
+      },
+      async reportOutcome(input) {
+        calls.push("report");
+        outcomes.push(input);
+      },
+      isRetryableStartup() {
+        return true;
+      },
+      isUnrecoverable() {
+        return false;
+      },
+    };
+
+    const orchestrator = new SessionOrchestrator({
+      store,
+      compute,
+      inference: createMockInference({ response: "ok" }),
+      idleTimeoutMinutes: 10,
+      now: () => clock,
+      startupRetries: () => 1,
+      reportFailure: () => undefined,
+    });
+
+    const estimate = await orchestrator.createEstimate("org/model");
+    const session = await orchestrator.start({ estimateId: estimate.id, confirmEstimate: true });
+    await orchestrator.awaitProvisioning(session.id);
+
+    expect(created).toBe(2);
+    expect(outcomes).toEqual([
+      expect.objectContaining({
+        outcome: "failure",
+        failureReason: "not_running_timeout",
+        elapsedMs: 900_000,
+      }),
+      expect.objectContaining({ outcome: "success" }),
+    ]);
+    expect(calls.indexOf("report")).toBeLessThan(calls.lastIndexOf("findOffer"));
+    expect(offerRequests.some((request) => request.excludeMachineIds?.includes(31))).toBe(true);
+    expect(orchestrator.getSession(session.id)?.state).toBe("active");
+  });
+
+  it.each(["user", "cap"] as const)(
+    "does not rent a replacement after a %s stop",
+    async (reason) => {
+      let releaseStartupFailure: ((error: Error) => void) | null = null;
+      let startedWaiting: (() => void) | null = null;
+      const waitingStarted = new Promise<void>((resolve) => {
+        startedWaiting = resolve;
+      });
+      let created = 0;
+      const compute: ComputeProvider = {
+        async findOffer() {
+          return offer;
+        },
+        async createInstance() {
+          created += 1;
+          return { instanceId: created };
+        },
+        async waitUntilReady() {
+          startedWaiting?.();
+          return new Promise<void>((_resolve, reject) => {
+            releaseStartupFailure = reject;
+          });
+        },
+        async destroyInstance() {},
+        isRetryableStartup() {
+          return true;
+        },
+      };
+      const orchestrator = new SessionOrchestrator({
+        store,
+        compute,
+        inference: createMockInference({ response: "ok" }),
+        idleTimeoutMinutes: 10,
+        now: () => clock,
+        startupRetries: () => 1,
+        reportFailure: () => undefined,
+      });
+
+      const estimate = await orchestrator.createEstimate("org/model");
+      const session = await orchestrator.start({ estimateId: estimate.id, confirmEstimate: true });
+      await waitingStarted;
+      await orchestrator.end(session.id, reason);
+      releaseStartupFailure?.(
+        Object.assign(new Error("provider says not running"), {
+          failureReason: "not_running_timeout",
+          elapsedMs: 900_000,
+        }),
+      );
+      await orchestrator.awaitProvisioning(session.id);
+
+      expect(created).toBe(1);
+      expect(store.get(session.id)?.state).toBe("ended");
+    },
+  );
 });

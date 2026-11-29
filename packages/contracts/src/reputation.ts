@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DEFAULT_API_BASE_URL } from "./ipc";
+import { failureReasonSchema } from "./gpu-insights";
 
 /** A machine is either known-good, known-bad, or has no history yet. */
 export const gpuStatusSchema = z.enum(["good", "unstable", "unknown"]);
@@ -17,27 +18,44 @@ export const gpuReputationSchema = z.object({
   lastFailureAt: z.string().nullable(),
   /** Why the machine was last marked unstable. Never contains prompts or keys. */
   lastError: z.string().max(600).nullable(),
-  updatedAt: z.string()
+  updatedAt: z.string(),
 });
 
-export const gpuReportSchema = z.object({
-  outcome: gpuOutcomeSchema,
+const gpuReportFields = {
   gpuName: z.string().max(120),
   /** Offer used for the attempt, kept for context only. */
   offerId: z.number().int().positive().optional(),
-  error: z.string().max(600).optional()
-});
+};
+
+export const gpuReportSchema = z.discriminatedUnion("outcome", [
+  z
+    .object({
+      ...gpuReportFields,
+      outcome: z.literal("success"),
+      failureReason: z.null().default(null),
+      elapsedMs: z.null().default(null),
+    })
+    .strict(),
+  z
+    .object({
+      ...gpuReportFields,
+      outcome: z.literal("failure"),
+      failureReason: failureReasonSchema,
+      elapsedMs: z.number().int().nonnegative().nullable(),
+    })
+    .strict(),
+]);
 
 export const gpuListSchema = z.object({
   gpus: z.array(gpuReputationSchema),
   /** Server clock, so clients can reason about staleness without drift. */
-  serverTime: z.string()
+  serverTime: z.string(),
 });
 
 export const gpuUpsertSchema = z.object({
   gpuName: z.string().max(120),
   status: gpuStatusSchema,
-  note: z.string().max(600).optional()
+  note: z.string().max(600).optional(),
 });
 
 export type GpuStatus = z.infer<typeof gpuStatusSchema>;

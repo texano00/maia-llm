@@ -53,7 +53,7 @@ export async function importLegacyReputation(
   }
 
   for (const record of parsed.data.gpus) {
-    await repository.save(record);
+    await repository.save({ ...record, lastError: null });
   }
 
   const archivedTo = `${options.file}.imported`;

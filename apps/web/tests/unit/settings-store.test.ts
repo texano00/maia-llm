@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_DIAGNOSTICS_URL,
   DEFAULT_GPU_FILTERS,
-  DEFAULT_GPU_STARTUP_RETRIES
+  DEFAULT_GPU_STARTUP_RETRIES,
 } from "@maia/contracts";
 import { closeDatabase, openDatabase, type DatabaseConnection } from "../../src/main/storage/db";
 import { SettingsStore, defaultAppSettings } from "../../src/main/services/settings/store";
@@ -34,13 +34,13 @@ describe("SettingsStore", () => {
       // minute boot into a ten minute one.
       minDownloadMbps: 1000,
       minUploadMbps: 200,
-      minDiskBandwidthMBps: 500
+      minDiskBandwidthMBps: 500,
     });
   });
 
   it("moves an install that still holds the old localhost default", () => {
     db.prepare(
-      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)"
+      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)",
     ).run(
       "account-test",
       JSON.stringify({
@@ -48,7 +48,7 @@ describe("SettingsStore", () => {
         gpuFilters: DEFAULT_GPU_FILTERS,
         gpuStartupRetries: DEFAULT_GPU_STARTUP_RETRIES,
       }),
-      "2026-11-03T00:00:00.000Z"
+      "2026-11-03T00:00:00.000Z",
     );
 
     expect(store.get().diagnosticsUrl).toBe(DEFAULT_DIAGNOSTICS_URL);
@@ -80,15 +80,19 @@ describe("SettingsStore", () => {
 
   it("falls back to defaults when the stored row is not valid settings", () => {
     db.prepare(
-      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)"
-    ).run("account-test", JSON.stringify({ diagnosticsUrl: "not a url" }), "2026-11-03T00:00:00.000Z");
+      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)",
+    ).run(
+      "account-test",
+      JSON.stringify({ diagnosticsUrl: "not a url" }),
+      "2026-11-03T00:00:00.000Z",
+    );
 
     expect(store.get()).toEqual(defaultAppSettings);
   });
 
   it("survives a corrupted row", () => {
     db.prepare(
-      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)"
+      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)",
     ).run("account-test", "{not json", "2026-11-03T00:00:00.000Z");
 
     expect(store.get()).toEqual(defaultAppSettings);
@@ -96,22 +100,33 @@ describe("SettingsStore", () => {
 
   it("uses the default retry count for settings saved before the option existed", () => {
     db.prepare(
-      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)"
+      "INSERT INTO account_settings (account_id, value_json, updated_at) VALUES (?, ?, ?)",
     ).run(
       "account-test",
       JSON.stringify({
         diagnosticsUrl: DEFAULT_DIAGNOSTICS_URL,
-        gpuFilters: DEFAULT_GPU_FILTERS
+        gpuFilters: DEFAULT_GPU_FILTERS,
       }),
-      "2026-11-03T00:00:00.000Z"
+      "2026-11-03T00:00:00.000Z",
     );
 
     expect(store.get().gpuStartupRetries).toBe(DEFAULT_GPU_STARTUP_RETRIES);
+    expect(store.get().gpuPerformanceContribution).toBe(false);
   });
 
   it("persists the configured GPU startup retry count", () => {
     expect(store.update({ gpuStartupRetries: 2 }).gpuStartupRetries).toBe(2);
     expect(store.get().gpuStartupRetries).toBe(2);
     expect(() => store.update({ gpuStartupRetries: 11 })).toThrowError();
+  });
+
+  it("persists GPU performance consent and restores its default with GPU settings", () => {
+    expect(store.update({ gpuPerformanceContribution: true }).gpuPerformanceContribution).toBe(
+      true,
+    );
+    expect(store.get().gpuPerformanceContribution).toBe(true);
+
+    expect(store.reset("gpu").gpuPerformanceContribution).toBe(false);
+    expect(store.get().gpuPerformanceContribution).toBe(false);
   });
 });

@@ -25,6 +25,7 @@ const FULL_UPDATE: Partial<AppSettings> = {
     minDiskBandwidthMBps: 400
   },
   gpuStartupRetries: 2,
+  gpuPerformanceContribution: true,
   usageReporting: true,
   walletWarnThresholdMicroUsd: 500_000,
   onboardingCompleted: true,

@@ -58,15 +58,29 @@ describe("GPU reputation API", () => {
 
     expect(report.statusCode).toBe(202);
     expect(report.json()).toMatchObject({ machineId: 154662, status: "unstable", failures: 1 });
+    expect(report.json()).toMatchObject({ lastError: null });
+    expect(JSON.stringify(report.json())).not.toContain("CDI devices");
+
+    const history = await app.inject({ method: "GET", url: "/v1/gpus/154662/reports" });
+    expect(history.json()).toMatchObject({
+      reports: [
+        {
+          error: null,
+          failureReason: "other_startup_failure",
+          elapsedMs: null,
+        },
+      ],
+    });
 
     const list = await app.inject({ method: "GET", url: "/v1/gpus" });
     const body = list.json() as {
-      gpus: Array<{ machineId: number; status: string; lastError: string }>;
+      gpus: Array<{ machineId: number; status: string; lastError: string | null }>;
     };
 
     expect(body.gpus).toHaveLength(1);
     expect(body.gpus[0]).toMatchObject({ machineId: 154662, status: "unstable" });
-    expect(body.gpus[0]!.lastError).toContain("CDI devices");
+    expect(body.gpus[0]!.lastError).toBeNull();
+    expect(JSON.stringify(body)).not.toContain("CDI devices");
 
     const single = await app.inject({ method: "GET", url: "/v1/gpus/154662" });
     expect(single.statusCode).toBe(200);
@@ -80,7 +94,12 @@ describe("GPU reputation API", () => {
     await app.inject({
       method: "POST",
       url: "/v1/gpus/42/reports",
-      payload: { outcome: "failure", gpuName: "L40S", error: "failed to start containers" },
+      payload: {
+        outcome: "failure",
+        gpuName: "L40S",
+        failureReason: "container_start",
+        elapsedMs: null,
+      },
     });
     await app.inject({
       method: "POST",
@@ -105,7 +124,13 @@ describe("GPU reputation API", () => {
     await app.inject({
       method: "POST",
       url: "/v1/gpus/77/reports",
-      payload: { outcome: "failure", gpuName: "RTX 4090", offerId: 10, error: "OCI runtime" },
+      payload: {
+        outcome: "failure",
+        gpuName: "RTX 4090",
+        offerId: 10,
+        failureReason: "container_start",
+        elapsedMs: 1200,
+      },
     });
     await app.inject({
       method: "POST",
@@ -116,14 +141,25 @@ describe("GPU reputation API", () => {
     const history = await app.inject({ method: "GET", url: "/v1/gpus/77/reports" });
     const body = history.json() as {
       machineId: number;
-      reports: Array<{ outcome: string; offerId: number | null; error: string | null }>;
+      reports: Array<{
+        outcome: string;
+        offerId: number | null;
+        error: string | null;
+        failureReason: string | null;
+        elapsedMs: number | null;
+      }>;
     };
 
     expect(history.statusCode).toBe(200);
     // A success resets the counters but must not erase what happened before.
     expect(body.reports).toHaveLength(2);
     expect(body.reports[0]).toMatchObject({ outcome: "success", offerId: 11 });
-    expect(body.reports[1]).toMatchObject({ outcome: "failure", error: "OCI runtime" });
+    expect(body.reports[1]).toMatchObject({
+      outcome: "failure",
+      error: null,
+      failureReason: "container_start",
+      elapsedMs: 1200,
+    });
 
     await app.close();
   });
@@ -139,7 +175,12 @@ describe("GPU reputation API", () => {
     await app.inject({
       method: "POST",
       url: "/v1/gpus/2/reports",
-      payload: { outcome: "failure", gpuName: "A100", error: "failed to create task" },
+      payload: {
+        outcome: "failure",
+        gpuName: "A100",
+        failureReason: "container_start",
+        elapsedMs: null,
+      },
     });
 
     const good = (await app.inject({ method: "GET", url: "/v1/gpus?status=good" })).json() as {
@@ -160,7 +201,7 @@ describe("GPU reputation API", () => {
       payload: { gpuName: "A100", status: "good", note: "verified by hand" },
     });
     expect(put.statusCode).toBe(200);
-    expect(put.json()).toMatchObject({ status: "good" });
+    expect(put.json()).toMatchObject({ status: "good", lastError: null });
 
     const removed = await app.inject({ method: "DELETE", url: "/v1/gpus/7" });
     expect(removed.statusCode).toBe(204);
@@ -199,7 +240,8 @@ describe("GPU reputation API", () => {
       await gpus.report(11, {
         outcome: "failure",
         gpuName: "RTX 3090",
-        error: "failed to start containers",
+        failureReason: "container_start",
+        elapsedMs: 900,
       });
       expect((await gpus.get(11))?.status).toBe("unstable");
 
@@ -217,7 +259,8 @@ describe("GPU reputation API", () => {
     await first.gpus.report(5, {
       outcome: "failure",
       gpuName: "RTX 3090",
-      error: "OCI runtime create failed",
+      failureReason: "container_start",
+      elapsedMs: 1200,
     });
     await first.db.close();
 

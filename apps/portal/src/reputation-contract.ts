@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { failureReasonSchema } from "./gpu-insights-contract.js";
 
 /**
  * The telemetry API is a standalone service: like `diagnostics.ts` it keeps its
@@ -22,12 +23,29 @@ export const gpuReputationSchema = z.object({
   updatedAt: z.string(),
 });
 
-export const gpuReportSchema = z.object({
-  outcome: gpuOutcomeSchema,
+const gpuReportFields = {
   gpuName: z.string().max(120),
   offerId: z.number().int().positive().optional(),
-  error: z.string().max(600).optional(),
-});
+};
+
+export const gpuReportSchema = z.discriminatedUnion("outcome", [
+  z
+    .object({
+      ...gpuReportFields,
+      outcome: z.literal("success"),
+      failureReason: z.null().default(null),
+      elapsedMs: z.null().default(null),
+    })
+    .strict(),
+  z
+    .object({
+      ...gpuReportFields,
+      outcome: z.literal("failure"),
+      failureReason: failureReasonSchema,
+      elapsedMs: z.number().int().nonnegative().nullable(),
+    })
+    .strict(),
+]);
 
 export const gpuListSchema = z.object({
   gpus: z.array(gpuReputationSchema),

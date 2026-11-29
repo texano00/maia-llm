@@ -61,7 +61,11 @@ describe("legacy JSON reputation import", () => {
     const result = await importLegacyReputation(repository, { file });
 
     expect(result).toEqual({ imported: 2, archivedTo: `${file}.imported` });
-    expect(await repository.find(154662)).toMatchObject({ status: "unstable", failures: 2 });
+    expect(await repository.find(154662)).toMatchObject({
+      status: "unstable",
+      failures: 2,
+      lastError: null,
+    });
     expect(await repository.find(999001)).toMatchObject({ status: "good", successes: 4 });
     expect(existsSync(file)).toBe(false);
     expect(existsSync(`${file}.imported`)).toBe(true);

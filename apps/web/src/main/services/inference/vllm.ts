@@ -114,6 +114,7 @@ export function createVllmRuntime(options: VllmRuntimeOptions): InferenceRuntime
 
       let text = "";
       let tokens = 0;
+      let tokensReliable = false;
 
       for await (const chunk of parseSseStream(response.body)) {
         const parsed = parseChunk(chunk);
@@ -132,12 +133,22 @@ export function createVllmRuntime(options: VllmRuntimeOptions): InferenceRuntime
           }
         }
 
-        if (parsed.usage?.completion_tokens) {
-          tokens = parsed.usage.completion_tokens;
+        const completionTokens = parsed.usage?.completion_tokens;
+        if (
+          typeof completionTokens === "number" &&
+          Number.isSafeInteger(completionTokens) &&
+          completionTokens > 0
+        ) {
+          tokens = completionTokens;
+          tokensReliable = true;
         }
       }
 
-      return { tokens: tokens || Math.max(1, Math.ceil(text.length / 4)), text };
+      return {
+        tokens: tokens || Math.max(1, Math.ceil(text.length / 4)),
+        tokensReliable,
+        text
+      };
     }
   };
 }

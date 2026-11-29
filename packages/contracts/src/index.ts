@@ -7,5 +7,6 @@ export * from "./internal";
 export * from "./config";
 export * from "./ipc";
 export * from "./reputation";
+export * from "./gpu-insights";
 export * from "./failure";
 export * from "./usage";

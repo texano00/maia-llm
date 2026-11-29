@@ -233,6 +233,8 @@ export const appSettingsSchema = z.object({
    * the first one, so the total is this value + 1.
    */
   gpuStartupRetries: z.number().int().min(0).max(10).default(DEFAULT_GPU_STARTUP_RETRIES),
+  /** Consent to retain unlinked, content-free GPU throughput measurements. */
+  gpuPerformanceContribution: z.boolean().default(false),
   /**
    * Opt-in, content-free usage measurements (tokens per second per run). Off by
    * default: nothing leaves the machine until the user enables it.

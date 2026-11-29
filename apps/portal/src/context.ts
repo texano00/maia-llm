@@ -11,10 +11,16 @@ import {
 import { createFailureRepository, type FailureRepository } from "./repositories/failures.js";
 import { createTelemetryRepository, type TelemetryRepository } from "./repositories/telemetry.js";
 import { createUsageRepository, type UsageRepository } from "./repositories/usage.js";
+import {
+  createGpuPerformanceRepository,
+  type GpuPerformanceRepository,
+} from "./repositories/gpu-performance.js";
 import { FailureService } from "./services/failure-service.js";
 import { GpuReputationService } from "./services/gpu-reputation-service.js";
 import { TelemetryService } from "./services/telemetry-service.js";
 import { UsageService } from "./services/usage-service.js";
+import { GpuPerformanceService } from "./services/gpu-performance-service.js";
+import { GpuInsightsService } from "./services/gpu-insights-service.js";
 import { AdminAuthService, TokenService } from "./services/portal-auth.js";
 import { InternalClient } from "./services/internal-client.js";
 import { createHuggingFaceCatalogueClient } from "./services/catalogue/huggingface.js";
@@ -28,6 +34,8 @@ export interface AppContext {
   gpus: GpuReputationService;
   telemetry: TelemetryService;
   usage: UsageService;
+  gpuPerformance: GpuPerformanceService;
+  gpuInsights: GpuInsightsService;
   failures: FailureService;
   tokens: TokenService;
   admins: AdminAuthService;
@@ -41,6 +49,7 @@ export interface AppContext {
     telemetry: TelemetryRepository;
     failures: FailureRepository;
     usage: UsageRepository;
+    gpuPerformance: GpuPerformanceRepository;
   };
   close(): Promise<void>;
 }
@@ -70,6 +79,7 @@ export async function createAppContext(options: CreateAppContextOptions = {}): P
   const telemetryRepository = createTelemetryRepository(db);
   const failureRepository = createFailureRepository(db);
   const usageRepository = createUsageRepository(db);
+  const gpuPerformanceRepository = createGpuPerformanceRepository(db);
 
   if (config.legacyReputationFile) {
     await importLegacyReputation(gpuRepository, { file: config.legacyReputationFile });
@@ -96,6 +106,15 @@ export async function createAppContext(options: CreateAppContextOptions = {}): P
     usageRepository,
     options.now ? () => new Date(options.now!()) : () => new Date(),
   );
+  const gpuPerformance = new GpuPerformanceService({
+    repository: gpuPerformanceRepository,
+    ...(options.now ? { now: options.now } : {}),
+  });
+  const gpuInsights = new GpuInsightsService({
+    gpus,
+    performance: gpuPerformance,
+    ...(options.now ? { now: options.now } : {}),
+  });
 
   const tokens = new TokenService({    db,
     secret: config.portalTokenSecret,
@@ -147,13 +166,21 @@ export async function createAppContext(options: CreateAppContextOptions = {}): P
     telemetry,
     failures,
     usage,
+    gpuPerformance,
+    gpuInsights,
     tokens,
     admins,
     internal,
     snapshot,
     useCases,
     useCaseAdmin,
-    repositories: { gpus: gpuRepository, telemetry: telemetryRepository, failures: failureRepository, usage: usageRepository },
+    repositories: {
+      gpus: gpuRepository,
+      telemetry: telemetryRepository,
+      failures: failureRepository,
+      usage: usageRepository,
+      gpuPerformance: gpuPerformanceRepository,
+    },
     async close() {
       if (ownsDatabase) {
         await db.close();

@@ -1,8 +1,8 @@
 import {
   DEFAULT_REPUTATION_URL,
   gpuListSchema,
-  type GpuOutcome,
-  type GpuReputation
+  type GpuReport,
+  type GpuReputation,
 } from "@maia/contracts";
 
 export interface GpuReputationClientOptions {
@@ -15,13 +15,9 @@ export interface GpuReputationClientOptions {
   logger?: { warn(message: string, context?: Record<string, unknown>): void } | undefined;
 }
 
-export interface GpuOutcomeReport {
+export type GpuOutcomeReport = {
   machineId: number | null;
-  gpuName: string;
-  outcome: GpuOutcome;
-  offerId?: number;
-  error?: string;
-}
+} & GpuReport;
 
 /**
  * Client for the shared GPU reputation API. Everything here is best effort: the
@@ -46,7 +42,7 @@ export class GpuReputationClient {
     const configured = this.options.getBaseUrl?.()?.trim();
     return (configured && configured.length > 0 ? configured : DEFAULT_REPUTATION_URL).replace(
       /\/+$/,
-      ""
+      "",
     );
   }
 
@@ -67,7 +63,7 @@ export class GpuReputationClient {
   async refresh(): Promise<void> {
     try {
       const response = await this.fetchImpl(`${this.baseUrl()}/v1/gpus?limit=1000`, {
-        signal: AbortSignal.timeout(this.timeoutMs)
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
 
       if (!response.ok) {
@@ -80,7 +76,7 @@ export class GpuReputationClient {
     } catch (error) {
       // Fail open: unknown machines stay eligible, the booking path is unaffected.
       this.options.logger?.warn("GPU reputation unavailable", {
-        reason: error instanceof Error ? error.message : String(error)
+        reason: error instanceof Error ? error.message : String(error),
       });
     } finally {
       this.inFlight = null;
@@ -101,9 +97,10 @@ export class GpuReputationClient {
           outcome: report.outcome,
           gpuName: report.gpuName,
           ...(report.offerId === undefined ? {} : { offerId: report.offerId }),
-          ...(report.error === undefined ? {} : { error: report.error.slice(0, 600) })
+          failureReason: report.failureReason,
+          elapsedMs: report.elapsedMs,
         }),
-        signal: AbortSignal.timeout(this.timeoutMs)
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
 
       // The verdict changed, so the next ranking must see it immediately.
@@ -111,7 +108,7 @@ export class GpuReputationClient {
     } catch (error) {
       this.options.logger?.warn("Could not report GPU outcome", {
         machineId: report.machineId,
-        reason: error instanceof Error ? error.message : String(error)
+        reason: error instanceof Error ? error.message : String(error),
       });
     }
   }

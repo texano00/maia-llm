@@ -5,6 +5,16 @@ import type { SqlDatabase } from "./db/database.js";
 import type { SnapshotService } from "./services/catalogue/snapshot-service.js";
 import { UseCaseError, type UseCaseAdminService } from "./services/catalogue/use-case-admin.js";
 import type { AdminAuthService } from "./services/portal-auth.js";
+import type { GpuInsightsService } from "./services/gpu-insights-service.js";
+import type { GpuReputationService } from "./services/gpu-reputation-service.js";
+import {
+  gpuContextBandSchema,
+  gpuModelTypeSchema,
+  gpuParameterBandSchema,
+  gpuQuantizationBandSchema,
+  gpuRuntimeSchema,
+  gpuWorkloadProfileSchema,
+} from "./gpu-insights-contract.js";
 import {
   InternalApiError,
   capabilitySchema,
@@ -25,6 +35,36 @@ const assetSchema = z.object({
   contentType: z.enum(["image/png", "image/jpeg", "image/webp"]),
   base64: z.string().min(1).max(4_000_000)
 });
+const gpuInsightsQuerySchema = z
+  .object({
+    machineId: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+    days: z.coerce.number().int().min(1).max(365).default(30),
+    modelType: gpuModelTypeSchema.optional(),
+    parameterBand: gpuParameterBandSchema.optional(),
+    runtime: gpuRuntimeSchema.optional(),
+    quantizationBand: gpuQuantizationBandSchema.optional(),
+    contextBand: gpuContextBandSchema.optional(),
+  })
+  .strict()
+  .superRefine((query, context) => {
+    const dimensions = [
+      query.modelType,
+      query.parameterBand,
+      query.runtime,
+      query.quantizationBand,
+      query.contextBand,
+    ];
+    const supplied = dimensions.filter((value) => value !== undefined).length;
+    if (supplied !== 0 && supplied !== dimensions.length) {
+      context.addIssue({
+        code: "custom",
+        message: "All workload dimensions must be provided together.",
+      });
+    }
+  });
+const gpuMachineParamsSchema = z.object({
+  machineId: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
 
 const capabilityChangeSchema = z
   .object({
@@ -41,6 +81,8 @@ export interface AdminRouteOptions {
   useCases: UseCaseAdminService;
   snapshot: SnapshotService;
   db: SqlDatabase;
+  gpus: GpuReputationService;
+  gpuInsights: GpuInsightsService;
   /** The product's internal API: accounts and capabilities live there. */
   internal: InternalAccountsApi;
   /** This portal build, e.g. `0.3.0`. */
@@ -69,6 +111,66 @@ export function registerAdminRoutes(app: FastifyInstance, options: AdminRouteOpt
   };
 
   const unauthorized = { error: "not_authenticated" } as const;
+
+  app.get("/admin-api/gpu-insights", async (request, reply) => {
+    if (!(await requireAdmin(request))) {
+      return reply.status(401).send(unauthorized);
+    }
+
+    const parsed = gpuInsightsQuerySchema.safeParse(request.query ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({ error: "invalid_query" });
+    }
+
+    const { machineId, days, ...dimensions } = parsed.data;
+    const profile =
+      dimensions.modelType === undefined
+        ? undefined
+        : gpuWorkloadProfileSchema.parse(dimensions);
+
+    return options.gpuInsights.list({
+      ...(machineId === undefined ? {} : { machineId }),
+      days,
+      ...(profile === undefined ? {} : { profile }),
+    });
+  });
+
+  app.post("/admin-api/gpu-insights/machines/:machineId/clear-quarantine", async (request, reply) => {
+    const adminId = await requireAdmin(request);
+    if (!adminId) {
+      return reply.status(401).send(unauthorized);
+    }
+
+    const params = gpuMachineParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return reply.status(400).send({ error: "invalid_machine_id" });
+    }
+
+    const result = await options.gpus.clearQuarantine(params.data.machineId);
+    if (!result) {
+      return reply.status(404).send({ error: "not_found" });
+    }
+    if (!result.cleared) {
+      return reply.status(409).send({ error: "not_quarantined" });
+    }
+
+    await options.db.execute(
+      `INSERT INTO audit_entries (occurred_at, actor_kind, actor_id, action, target)
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        new Date(now()).toISOString(),
+        "admin",
+        adminId,
+        "gpu_quarantine_cleared",
+        String(params.data.machineId),
+      ],
+    );
+
+    return {
+      machineId: result.machine.machineId,
+      status: result.machine.status,
+    };
+  });
 
   // Which builds are running: this backoffice, and the product behind it. An
   // operator looking at a screen needs to know which release it came from, and

@@ -7,7 +7,7 @@ const RUNNING = {
   actual_status: "running",
   status_msg: null,
   public_ipaddr: "203.0.113.5",
-  ports: { "8000/tcp": [{ HostIp: "203.0.113.5", HostPort: "30000" }] }
+  ports: { "8000/tcp": [{ HostIp: "203.0.113.5", HostPort: "30000" }] },
 };
 
 /**
@@ -28,7 +28,7 @@ describe("a host that has not reported in yet", () => {
       pause: async (ms) => {
         clock.value += ms;
       },
-      ...extra
+      ...extra,
     });
   }
 
@@ -44,7 +44,7 @@ describe("a host that has not reported in yet", () => {
           return { ...RUNNING, actual_status: null, status_msg: null, ports: {} };
         }
         return RUNNING;
-      }
+      },
     } as unknown as VastAiClient;
 
     const provider = providerWith(clock, client, {
@@ -52,13 +52,13 @@ describe("a host that has not reported in yet", () => {
       fetchImpl: (async () =>
         new Response(
           JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }),
-          { status: 200 }
-        )) as unknown as typeof fetch
+          { status: 200 },
+        )) as unknown as typeof fetch,
     });
 
     const progress: string[] = [];
     await provider.waitUntilReady(1, 40 * 60_000, (update) =>
-      progress.push(`${update.status}:${update.message ?? ""}`)
+      progress.push(`${update.status}:${update.message ?? ""}`),
     );
 
     expect(progress.join(" | ")).toMatch(/203\.0\.113\.5:30000/);
@@ -72,20 +72,20 @@ describe("a host that has not reported in yet", () => {
     const client = {
       async getInstance() {
         return { ...RUNNING, actual_status: undefined, cur_state: "running" };
-      }
+      },
     } as unknown as VastAiClient;
 
     const provider = providerWith(clock, client, {
       fetchImpl: (async () =>
         new Response(
           JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }),
-          { status: 200 }
-        )) as unknown as typeof fetch
+          { status: 200 },
+        )) as unknown as typeof fetch,
     });
 
     const progress: string[] = [];
     await provider.waitUntilReady(1, 40 * 60_000, (update) =>
-      progress.push(`${update.status}:${update.message ?? ""}`)
+      progress.push(`${update.status}:${update.message ?? ""}`),
     );
 
     expect(progress.join(" | ")).toMatch(/203\.0\.113\.5:30000/);
@@ -96,7 +96,7 @@ describe("a host that has not reported in yet", () => {
     const client = {
       async getInstance() {
         return { ...RUNNING, actual_status: null, status_msg: null, ports: {} };
-      }
+      },
     } as unknown as VastAiClient;
 
     const provider = providerWith(clock, client, { unknownStatusTimeoutMs: 5 * 60_000 });
@@ -106,5 +106,109 @@ describe("a host that has not reported in yet", () => {
     // The budget is the instance's own silence, not the whole boot allowance.
     expect(clock.value - startedAt).toBeLessThan(20 * 60_000);
     expect(clock.value - startedAt).toBeGreaterThanOrEqual(5 * 60_000);
+  });
+
+  it("expires a persistent lifecycle not-running timer despite message churn and a transient poll failure", async () => {
+    const clock = { value: Date.parse("2026-11-14T10:00:00.000Z") };
+    let polls = 0;
+    const client = {
+      async getInstance() {
+        polls += 1;
+        if (polls === 3) {
+          throw new Error("temporary provider poll failure");
+        }
+        return {
+          ...RUNNING,
+          actual_status: "not running",
+          cur_state: "not running",
+          status_msg: `changing progress ${polls}`,
+          ports: {},
+        };
+      },
+    } as unknown as VastAiClient;
+    const provider = providerWith(clock, client, {
+      stallTimeoutMs: 15 * 60_000,
+      quietWindowMs: 60 * 60_000,
+      pollIntervalMs: 5 * 60_000,
+    });
+
+    await expect(provider.waitUntilReady(1, 60 * 60_000)).rejects.toMatchObject({
+      failureReason: "not_running_timeout",
+      elapsedMs: 15 * 60_000,
+    });
+    expect(polls).toBe(4);
+  });
+
+  it("clears the timer only after lifecycle state becomes active", async () => {
+    const clock = { value: Date.parse("2026-11-14T10:00:00.000Z") };
+    let polls = 0;
+    const client = {
+      async getInstance() {
+        polls += 1;
+        if (polls <= 2) {
+          return { ...RUNNING, actual_status: "not running", cur_state: "not running" };
+        }
+        if (polls === 3) {
+          return { ...RUNNING, actual_status: "loading", cur_state: "running", ports: {} };
+        }
+        if (polls <= 5) {
+          return { ...RUNNING, actual_status: "not running", cur_state: "not running", ports: {} };
+        }
+        return RUNNING;
+      },
+    } as unknown as VastAiClient;
+    const provider = providerWith(clock, client, {
+      stallTimeoutMs: 15 * 60_000,
+      quietWindowMs: 60 * 60_000,
+      pollIntervalMs: 5 * 60_000,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }),
+          {
+            status: 200,
+          },
+        )) as unknown as typeof fetch,
+    });
+
+    await expect(provider.waitUntilReady(1, 60 * 60_000)).resolves.toBeUndefined();
+    expect(polls).toBe(6);
+  });
+
+  it.each([
+    ["missing lifecycle state", undefined],
+    ["conflicting container state", "running"],
+  ])("does not start the lifecycle timer for %s", async (_label, lifecycleState) => {
+    const clock = { value: Date.parse("2026-11-14T10:00:00.000Z") };
+    let polls = 0;
+    const client = {
+      async getInstance() {
+        polls += 1;
+        if (polls <= 4) {
+          return {
+            ...RUNNING,
+            actual_status: "not running",
+            cur_state: lifecycleState,
+            status_msg: `provider update ${polls}`,
+            ports: {},
+          };
+        }
+        return RUNNING;
+      },
+    } as unknown as VastAiClient;
+    const provider = providerWith(clock, client, {
+      stallTimeoutMs: 15 * 60_000,
+      quietWindowMs: 60 * 60_000,
+      pollIntervalMs: 5 * 60_000,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }),
+          {
+            status: 200,
+          },
+        )) as unknown as typeof fetch,
+    });
+
+    await expect(provider.waitUntilReady(1, 60 * 60_000)).resolves.toBeUndefined();
+    expect(polls).toBe(5);
   });
 });

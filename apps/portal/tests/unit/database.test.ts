@@ -43,6 +43,8 @@ describe("migrations", () => {
         "portal-auth",
         "catalogue-snapshots",
         "usage-samples",
+        "gpu-reliability",
+        "gpu-performance",
       ]);
 
       // Running again is a no-op, which is what a restart does.
@@ -58,6 +60,7 @@ describe("migrations", () => {
         "catalogue_assets",
         "failure_reports",
         "gpu_machines",
+        "gpu_performance_samples",
         "gpu_reports",
         "installation_credentials",
         "installations",

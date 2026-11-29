@@ -16,7 +16,9 @@ import {
   versionInfo,
   updateUseCase,
   uploadImage,
-  provisioningSummary
+  provisioningSummary,
+  gpuInsights,
+  clearGpuQuarantine,
 } from "./api.js";
 
 const TABS = [
@@ -24,8 +26,55 @@ const TABS = [
   { id: "accounts", label: "Accounts" },
   { id: "use-cases", label: "Use cases" },
   { id: "audit", label: "Audit" },
-  { id: "provisioning", label: "Provisioning" }
+  { id: "provisioning", label: "Provisioning" },
+  { id: "gpu-insights", label: "GPU insights" },
 ];
+
+const GPU_WORKLOAD_FILTERS = [
+  {
+    key: "modelType",
+    label: "Model type",
+    options: ["text", "text-to-image", "image-to-text", "image-to-image"],
+  },
+  {
+    key: "parameterBand",
+    label: "Parameter band",
+    options: ["unknown", "0-7B", "8-14B", "15-30B", "31-70B", ">70B"],
+  },
+  { key: "runtime", label: "Runtime", options: ["vllm", "llamacpp"] },
+  {
+    key: "quantizationBand",
+    label: "Quantization",
+    options: ["unknown", "q2", "q3", "q4", "q5", "q6", "q8", "f16", "other"],
+  },
+  {
+    key: "contextBand",
+    label: "Context band",
+    options: ["unknown", "<=8k", "8-32k", "32-128k", ">128k"],
+  },
+];
+
+const EMPTY_GPU_FILTERS = {
+  machineId: "",
+  days: "30",
+  ...Object.fromEntries(GPU_WORKLOAD_FILTERS.map(({ key }) => [key, ""])),
+};
+
+export function gpuPerformanceEmptyState(profileSelected, summaries) {
+  if (!profileSelected) {
+    return "Select every workload dimension to view comparable performance.";
+  }
+  if (summaries.length === 0) {
+    return "No performance samples match this workload in the last 30 days.";
+  }
+  return null;
+}
+
+export function gpuPerformanceRankingState(summary) {
+  return summary.sampleCount < 5 || !summary.rankingEligible
+    ? "Sparse data: this workload does not meet the five-sample ranking threshold."
+    : "Ranking eligible";
+}
 
 export default function App() {
   const [session, setSession] = useState(undefined);
@@ -142,8 +191,269 @@ export default function App() {
       {!detailRoute && tab === "use-cases" ? <UseCases /> : null}
       {!detailRoute && tab === "audit" ? <Audit /> : null}
       {!detailRoute && tab === "provisioning" ? <Provisioning /> : null}
+      {!detailRoute && tab === "gpu-insights" ? <GpuInsights /> : null}
     </div>
   );
+}
+
+function GpuInsights() {
+  const [filters, setFilters] = useState(EMPTY_GPU_FILTERS);
+  const [appliedFilters, setAppliedFilters] = useState(null);
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [busyMachineId, setBusyMachineId] = useState(null);
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+
+  const load = useCallback(async (nextFilters) => {
+    const dimensions = GPU_WORKLOAD_FILTERS.map(({ key }) => nextFilters[key]);
+    const selectedDimensions = dimensions.filter(Boolean).length;
+    if (selectedDimensions !== 0 && selectedDimensions !== dimensions.length) {
+      setData(null);
+      setAppliedFilters(null);
+      setError("Choose all five workload dimensions, or leave all five empty.");
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await gpuInsights({
+        ...nextFilters,
+        machineId: nextFilters.machineId || undefined,
+        days: Number(nextFilters.days),
+      });
+      setData(result);
+      setAppliedFilters(nextFilters);
+    } catch (failure) {
+      setData(null);
+      setAppliedFilters(null);
+      setError(failure.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load(EMPTY_GPU_FILTERS);
+  }, [load]);
+
+  async function clear(machineId) {
+    if (!window.confirm(`Clear the active quarantine for machine ${machineId}?`)) {
+      return;
+    }
+
+    setBusyMachineId(machineId);
+    setError(null);
+    setNotice(null);
+    try {
+      await clearGpuQuarantine(machineId);
+      setNotice(`Quarantine cleared for machine ${machineId}.`);
+      await load(appliedFilters ?? filters);
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setBusyMachineId(null);
+    }
+  }
+
+  function updateFilter(key, value) {
+    setFilters((current) => ({ ...current, [key]: value }));
+  }
+
+  const profileSelected =
+    appliedFilters !== null &&
+    GPU_WORKLOAD_FILTERS.every(({ key }) => Boolean(appliedFilters[key]));
+
+  return (
+    <>
+      {error ? <div className="alert">{error}</div> : null}
+      {notice ? <div className="muted">{notice}</div> : null}
+      <section className="card">
+        <h2>GPU insights</h2>
+        <p className="muted">
+          Reliability history covers the selected window. Performance summaries match all five
+          normalized workload dimensions and use the latest 30 days.
+        </p>
+        <form
+          className="gpu-insights-filters"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void load(filters);
+          }}
+        >
+          <label>
+            Machine ID
+            <input
+              type="number"
+              min="1"
+              step="1"
+              value={filters.machineId}
+              onChange={(event) => updateFilter("machineId", event.target.value)}
+              placeholder="All machines"
+            />
+          </label>
+          <label>
+            History window
+            <select
+              value={filters.days}
+              onChange={(event) => updateFilter("days", event.target.value)}
+            >
+              {[7, 30, 90, 365].map((days) => (
+                <option key={days} value={days}>
+                  {days} days
+                </option>
+              ))}
+            </select>
+          </label>
+          {GPU_WORKLOAD_FILTERS.map(({ key, label, options }) => (
+            <label key={key}>
+              {label}
+              <select
+                value={filters[key]}
+                onChange={(event) => updateFilter(key, event.target.value)}
+              >
+                <option value="">All / not selected</option>
+                {options.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+          <div className="row gpu-filter-actions">
+            <button type="submit" disabled={loading}>
+              {loading ? "Loading…" : "Apply filters"}
+            </button>
+            <span className="muted">Showing up to 200 recently updated machines.</span>
+          </div>
+        </form>
+      </section>
+
+      <GpuInsightsResults
+        data={data}
+        profileSelected={profileSelected}
+        busyMachineId={busyMachineId}
+        onClear={clear}
+      />
+    </>
+  );
+}
+
+export function GpuInsightsResults({ data, profileSelected, busyMachineId, onClear }) {
+  if (!data) {
+    return null;
+  }
+  if (data.machines.length === 0) {
+    return (
+      <section className="card">
+        <p className="muted">No GPU history matches these filters.</p>
+      </section>
+    );
+  }
+
+  return data.machines.map((machine) => {
+    const performanceState = gpuPerformanceEmptyState(
+      profileSelected,
+      machine.performanceSummaries,
+    );
+    return (
+      <section className="card gpu-machine" key={machine.machineId}>
+        <div className="row space-between">
+          <h3>
+            {machine.gpuName} <span className="muted">· machine {machine.machineId}</span>
+          </h3>
+          <div className="row">
+            <span className={`pill ${machine.quarantined ? "danger" : "ok"}`}>
+              {machine.quarantined ? "Quarantined" : machine.status}
+            </span>
+            {machine.quarantined ? (
+              <button
+                className="ghost"
+                disabled={busyMachineId === machine.machineId}
+                onClick={() => onClear(machine.machineId)}
+              >
+                {busyMachineId === machine.machineId ? "Clearing…" : "Clear quarantine"}
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <dl className="detail-grid">
+          <div>
+            <dt>Successful attempts</dt>
+            <dd>{machine.successes}</dd>
+          </div>
+          <div>
+            <dt>Failed attempts</dt>
+            <dd>{machine.failures}</dd>
+          </div>
+          <div>
+            <dt>Last success</dt>
+            <dd>
+              {machine.lastSuccessAt ? new Date(machine.lastSuccessAt).toLocaleString() : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Last failure</dt>
+            <dd>
+              {machine.lastFailureAt ? new Date(machine.lastFailureAt).toLocaleString() : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Profile updated</dt>
+            <dd>{new Date(machine.updatedAt).toLocaleString()}</dd>
+          </div>
+        </dl>
+
+        <h4>Provisioning history</h4>
+        {machine.reports.length === 0 ? (
+          <p className="muted">No provisioning reports in this history window.</p>
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Outcome</th>
+                <th>Normalized reason</th>
+                <th>Elapsed</th>
+                <th>Reported</th>
+              </tr>
+            </thead>
+            <tbody>
+              {machine.reports.map((report, index) => (
+                <tr key={`${report.reportedAt}-${index}`}>
+                  <td data-label="Outcome">{report.outcome}</td>
+                  <td data-label="Normalized reason">{report.failureReason ?? "—"}</td>
+                  <td data-label="Elapsed">
+                    {report.elapsedMs === null ? "—" : `${(report.elapsedMs / 1000).toFixed(1)} s`}
+                  </td>
+                  <td data-label="Reported">{new Date(report.reportedAt).toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        <h4>Workload performance</h4>
+        {performanceState ? <p className="muted">{performanceState}</p> : null}
+        {machine.performanceSummaries.map((summary, index) => (
+          <div key={`${summary.runtime}-${index}`}>
+            <p className="muted">
+              {summary.modelType} · {summary.parameterBand} · {summary.runtime} ·{" "}
+              {summary.quantizationBand} · {summary.contextBand}
+            </p>
+            <p>
+              Median {summary.medianTokensPerMinute?.toFixed(1) ?? "—"} tokens/min ·{" "}
+              {summary.sampleCount} samples · latest{" "}
+              {summary.lastObservedAt ? new Date(summary.lastObservedAt).toLocaleString() : "—"} ·{" "}
+              {gpuPerformanceRankingState(summary)}
+            </p>
+          </div>
+        ))}
+      </section>
+    );
+  });
 }
 
 /**
@@ -165,7 +475,7 @@ function Accounts() {
       setError(
         failure.code === "unavailable"
           ? "The product cannot be reached right now. Check MAIA_INTERNAL_TOKEN and MAIA_WEB_INTERNAL_URL."
-          : failure.message
+          : failure.message,
       );
     }
   }, []);
@@ -177,7 +487,7 @@ function Accounts() {
   async function toggle(account, capability, has) {
     if (has && capability === "operator") {
       const confirmed = window.confirm(
-        `Revoke operator from ${account.email}? Their developer settings disappear on the next request.`
+        `Revoke operator from ${account.email}? Their developer settings disappear on the next request.`,
       );
       if (!confirmed) {
         return;
@@ -195,7 +505,7 @@ function Accounts() {
       setError(
         failure.code === "last-operator"
           ? "That is the last operator. Grant somebody else first."
-          : failure.message
+          : failure.message,
       );
     } finally {
       setBusyId(null);
@@ -285,7 +595,6 @@ function Accounts() {
   );
 }
 
-
 /** Money is stored in millionths of a dollar end to end. */
 function usd(micro) {
   if (micro === null || micro === undefined) {
@@ -338,11 +647,11 @@ function AccountDetail({ accountId }) {
         setError(
           failure.code === "unavailable" || failure.status === 503
             ? "The product cannot be reached right now. Check MAIA_INTERNAL_TOKEN and MAIA_WEB_INTERNAL_URL."
-            : failure.message
+            : failure.message,
         );
       }
     },
-    [accountId]
+    [accountId],
   );
 
   useEffect(() => {
@@ -352,7 +661,7 @@ function AccountDetail({ accountId }) {
   async function toggle(capability, has) {
     if (has && capability === "operator") {
       const confirmed = window.confirm(
-        `Revoke operator from ${detail.account.email}? Their developer settings disappear on the next request.`
+        `Revoke operator from ${detail.account.email}? Their developer settings disappear on the next request.`,
       );
       if (!confirmed) {
         return;
@@ -370,7 +679,7 @@ function AccountDetail({ accountId }) {
       setError(
         failure.code === "last-operator"
           ? "That is the last operator. Grant somebody else first."
-          : failure.message
+          : failure.message,
       );
     } finally {
       setBusy(false);
@@ -380,7 +689,9 @@ function AccountDetail({ accountId }) {
   if (gone) {
     return (
       <section className="card">
-        <a className="back-link" href="#/accounts">← Accounts</a>
+        <a className="back-link" href="#/accounts">
+          ← Accounts
+        </a>
         <h2>Account no longer exists</h2>
         <p className="muted">
           The product has no account with that id. It may have been deleted since the list was
@@ -393,7 +704,9 @@ function AccountDetail({ accountId }) {
   if (!detail) {
     return (
       <section className="card">
-        <a className="back-link" href="#/accounts">← Accounts</a>
+        <a className="back-link" href="#/accounts">
+          ← Accounts
+        </a>
         {error ? <div className="alert">{error}</div> : <p className="muted">Loading…</p>}
       </section>
     );
@@ -408,7 +721,9 @@ function AccountDetail({ accountId }) {
 
   return (
     <>
-      <a className="back-link" href="#/accounts">← Accounts</a>
+      <a className="back-link" href="#/accounts">
+        ← Accounts
+      </a>
       {error ? <div className="alert">{error}</div> : null}
       {notice ? <div className="muted">{notice}</div> : null}
 
@@ -425,10 +740,22 @@ function AccountDetail({ accountId }) {
           </button>
         </div>
         <dl className="detail-grid">
-          <div><dt>Account id</dt><dd className="wrap">{account.id}</dd></div>
-          <div><dt>Active runs</dt><dd>{account.activeSessions}</dd></div>
-          <div><dt>Debug</dt><dd>{hasDebug ? "granted" : "—"}</dd></div>
-          <div><dt>Operator</dt><dd>{hasOperator ? "granted" : "—"}</dd></div>
+          <div>
+            <dt>Account id</dt>
+            <dd className="wrap">{account.id}</dd>
+          </div>
+          <div>
+            <dt>Active runs</dt>
+            <dd>{account.activeSessions}</dd>
+          </div>
+          <div>
+            <dt>Debug</dt>
+            <dd>{hasDebug ? "granted" : "—"}</dd>
+          </div>
+          <div>
+            <dt>Operator</dt>
+            <dd>{hasOperator ? "granted" : "—"}</dd>
+          </div>
         </dl>
         <div className="row">
           <button className="ghost" disabled={busy} onClick={() => void toggle("debug", hasDebug)}>
@@ -462,7 +789,9 @@ function AccountDetail({ accountId }) {
             <tbody>
               {detail.now.map((run) => (
                 <tr key={run.id}>
-                  <td data-label="Model" className="models wrap">{run.modelId}</td>
+                  <td data-label="Model" className="models wrap">
+                    {run.modelId}
+                  </td>
                   <td data-label="State">{run.state}</td>
                   <td data-label="Elapsed">{duration(run.elapsedSeconds)}</td>
                   <td data-label="Accrued">{usd(run.accruedMicroUsd)}</td>
@@ -480,8 +809,14 @@ function AccountDetail({ accountId }) {
         <h2>Usage, last {usage.windowDays} days</h2>
         {usage.available ? (
           <dl className="detail-grid">
-            <div><dt>Runs measured</dt><dd>{usage.runs ?? 0}</dd></div>
-            <div><dt>Output tokens</dt><dd>{(usage.outputTokens ?? 0).toLocaleString()}</dd></div>
+            <div>
+              <dt>Runs measured</dt>
+              <dd>{usage.runs ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Output tokens</dt>
+              <dd>{(usage.outputTokens ?? 0).toLocaleString()}</dd>
+            </div>
             <div>
               <dt>Average speed</dt>
               <dd>
@@ -490,7 +825,10 @@ function AccountDetail({ accountId }) {
                   : "no measurements"}
               </dd>
             </div>
-            <div><dt>Spent</dt><dd>{usd(usage.spendMicroUsd ?? 0)}</dd></div>
+            <div>
+              <dt>Spent</dt>
+              <dd>{usd(usage.spendMicroUsd ?? 0)}</dd>
+            </div>
             <div>
               <dt>Outcomes</dt>
               <dd>
@@ -526,7 +864,9 @@ function AccountDetail({ accountId }) {
             <tbody>
               {detail.history.runs.map((run) => (
                 <tr key={run.id}>
-                  <td data-label="Model" className="models wrap">{run.modelId}</td>
+                  <td data-label="Model" className="models wrap">
+                    {run.modelId}
+                  </td>
                   <td data-label="Started">{when(run.startedAt)}</td>
                   <td data-label="Duration">{duration(run.durationSeconds)}</td>
                   <td data-label="Rate">{usd(run.rateMicroUsd ?? run.hourlyRateMicroUsd)}/h</td>
@@ -566,11 +906,26 @@ function AccountDetail({ accountId }) {
       <section className="card">
         <h2>Stored data</h2>
         <dl className="detail-grid">
-          <div><dt>Conversations</dt><dd>{detail.storage.conversations}</dd></div>
-          <div><dt>Messages</dt><dd>{detail.storage.messages}</dd></div>
-          <div><dt>Images</dt><dd>{detail.storage.images}</dd></div>
-          <div><dt>Oldest</dt><dd>{when(detail.storage.oldestAt)}</dd></div>
-          <div><dt>Newest</dt><dd>{when(detail.storage.newestAt)}</dd></div>
+          <div>
+            <dt>Conversations</dt>
+            <dd>{detail.storage.conversations}</dd>
+          </div>
+          <div>
+            <dt>Messages</dt>
+            <dd>{detail.storage.messages}</dd>
+          </div>
+          <div>
+            <dt>Images</dt>
+            <dd>{detail.storage.images}</dd>
+          </div>
+          <div>
+            <dt>Oldest</dt>
+            <dd>{when(detail.storage.oldestAt)}</dd>
+          </div>
+          <div>
+            <dt>Newest</dt>
+            <dd>{when(detail.storage.newestAt)}</dd>
+          </div>
         </dl>
         <p className="muted">
           Counts only. Conversation titles, message text and image files never leave the product.
@@ -706,7 +1061,7 @@ function Operations() {
       setError(
         failure.code === "refresh_in_progress"
           ? "A refresh is already running. Wait for it to finish."
-          : failure.message
+          : failure.message,
       );
     } finally {
       setBusy(false);
@@ -764,7 +1119,9 @@ function Operations() {
                 </td>
                 <td data-label="Models">{run.models}</td>
                 <td data-label="Failed">{run.failed}</td>
-                <td className="muted" data-label="Error">{run.error ?? ""}</td>
+                <td className="muted" data-label="Error">
+                  {run.error ?? ""}
+                </td>
               </tr>
             ))}
             {status && status.runs.length === 0 ? (
@@ -788,7 +1145,7 @@ const emptyDraft = {
   modelsText: "",
   imageUrl: "",
   enabled: true,
-  version: 0
+  version: 0,
 };
 
 function UseCases() {
@@ -816,7 +1173,7 @@ function UseCases() {
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean),
-    [draft.modelsText]
+    [draft.modelsText],
   );
 
   function edit(useCase) {
@@ -827,7 +1184,7 @@ function UseCases() {
       modelsText: useCase.models.map((model) => model.id).join("\n"),
       imageUrl: useCase.imageUrl ?? "",
       enabled: useCase.enabled,
-      version: useCase.version
+      version: useCase.version,
     });
     setNotice(null);
     setError(null);
@@ -844,7 +1201,7 @@ function UseCases() {
       models,
       imageUrl: draft.imageUrl || null,
       enabled: draft.enabled,
-      ...(draft.id ? { version: draft.version } : {})
+      ...(draft.id ? { version: draft.version } : {}),
     };
 
     try {
@@ -861,7 +1218,7 @@ function UseCases() {
       setError(
         failure.code === "conflict"
           ? "Someone else changed this use case. Reload it before saving."
-          : failure.message
+          : failure.message,
       );
     } finally {
       setBusy(false);
@@ -1012,7 +1369,9 @@ function UseCases() {
             <textarea
               value={draft.modelsText}
               onChange={(event) => setDraft({ ...draft, modelsText: event.target.value })}
-              placeholder={"Qwen/Qwen2.5-7B-Instruct\nhuihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"}
+              placeholder={
+                "Qwen/Qwen2.5-7B-Instruct\nhuihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"
+              }
               required
             />
           </label>

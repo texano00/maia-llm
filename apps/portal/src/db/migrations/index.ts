@@ -4,6 +4,8 @@ import { failureReports } from "./002-failure-reports.js";
 import { portalAuth } from "./003-portal-auth.js";
 import { catalogueSnapshots } from "./004-catalogue-snapshots.js";
 import { usageSamples } from "./005-usage-samples.js";
+import { gpuReliability } from "./006-gpu-reliability.js";
+import { gpuPerformance } from "./007-gpu-performance.js";
 
 /**
  * Ordered list of schema migrations.
@@ -21,5 +23,7 @@ export const migrations: readonly Migration[] = [
   failureReports,
   portalAuth,
   catalogueSnapshots,
-  usageSamples
+  usageSamples,
+  gpuReliability,
+  gpuPerformance,
 ];

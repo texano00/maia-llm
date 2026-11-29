@@ -319,6 +319,22 @@ export function SettingsPage() {
     }
   }
 
+  async function toggleGpuPerformanceContribution(next: boolean): Promise<void> {
+    const bridge = window.maia;
+    if (!bridge) {
+      return;
+    }
+
+    const result = await bridge.invoke<AppSettings>("settings.update", {
+      gpuPerformanceContribution: next
+    });
+    if (result.ok) {
+      setSettings(result.data);
+    } else {
+      setError(result.error.message);
+    }
+  }
+
   async function saveDiagnostics(next: string): Promise<void> {
     const bridge = window.maia;
     if (!bridge) {
@@ -743,6 +759,22 @@ export function SettingsPage() {
               }}
             />
           </label>
+          <label className="inline-field">
+            <input
+              type="checkbox"
+              checked={settings?.gpuPerformanceContribution ?? false}
+              disabled={!bridgeAvailable || settings === null}
+              onChange={(event) => void toggleGpuPerformanceContribution(event.target.checked)}
+            />
+            <span>Contribute anonymized GPU performance samples</span>
+          </label>
+          <p className="field-hint">
+            When enabled, completed generations may share the GPU machine and model category,
+            normalized workload settings, output-token count, generation time, and timestamp.
+            Prompts, responses, raw model names, and account, session, or installation identifiers
+            are never sent. Samples are unlinked and kept indefinitely. Turning this off stops
+            future samples; previously collected samples cannot be attributed or removed.
+          </p>
           <label className="field">
             <span>Warn me when the vast.ai balance falls below (USD)</span>
             <input

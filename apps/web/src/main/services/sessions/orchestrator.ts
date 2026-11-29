@@ -1,10 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_GPU_STARTUP_RETRIES,
+  failureReasonSchema,
   type Estimate,
   type EstimatePreview,
   type FailureEvent,
+  type FailureReason,
   type GpuFilters,
+  type GpuReport,
   type ModelCapability,
   type PowerTier,
   type ReleaseReason,
@@ -98,13 +101,11 @@ export interface ComputeProvider {
    */
   isRetryableStartup?(error: unknown): boolean;
   /** Publishes the outcome so every workspace learns from this attempt. */
-  reportOutcome?(input: {
-    machineId: number | null;
-    gpuName: string;
-    outcome: "success" | "failure";
-    offerId?: number;
-    error?: string;
-  }): Promise<void>;
+  reportOutcome?(
+    input: {
+      machineId: number | null;
+    } & GpuReport
+  ): Promise<void>;
 }
 
 /** A status change reported by the provider while the instance boots. */
@@ -139,7 +140,19 @@ export interface InferenceRuntime {
     /** The run's key, when the server was started with one. Never logged. */
     apiKey?: string | null;
     onDelta: (kind: StreamKind, text: string) => void;
-  }): Promise<{ tokens: number; text: string }>;
+  }): Promise<{ tokens: number; text: string; tokensReliable?: boolean }>;
+}
+
+export interface CompletedGpuGeneration {
+  modelId: string;
+  machineId: number;
+  gpuName: string;
+  runtime: Session["runtime"];
+  contextWindow: number | null;
+  outputTokens: number;
+  tokensReliable: true;
+  generationMs: number;
+  occurredAt: string;
 }
 
 export type SessionErrorCode =
@@ -176,7 +189,12 @@ export interface SessionOrchestratorOptions {
   now?: () => number;
   /** Injectable pause between booking attempts so tests stay fast. */
   delay?: (ms: number) => Promise<void>;
-  logger?: { info(message: string, context?: Record<string, unknown>): void; warn(message: string, context?: Record<string, unknown>): void } | undefined;
+  logger?:
+    | {
+        info(message: string, context?: Record<string, unknown>): void;
+        warn(message: string, context?: Record<string, unknown>): void;
+      }
+    | undefined;
   readinessTimeoutMs?: number;
   /**
    * What a booting run reports against: a *report point*, never a release
@@ -232,6 +250,10 @@ export interface SessionOrchestratorOptions {
   runtimeFor?: (modelId: string) => Session["runtime"];
   /** Called once when a run reaches a terminal state, after metrics are stored. */
   onRunFinished?: (session: Session) => void;
+  /** Current account-owner consent; checked after each completed generation. */
+  gpuPerformanceContributionEnabled?: () => boolean;
+  /** Best-effort contribution of one completed generation's content-free metrics. */
+  submitGpuPerformanceSample?: (input: CompletedGpuGeneration) => void | Promise<void>;
   /** The model's documented context window, for the parameter panel. */
   contextWindowFor?: (modelId: string) => number | null;
   /**
@@ -350,8 +372,7 @@ export class SessionOrchestrator {
 
   constructor(private readonly options: SessionOrchestratorOptions) {
     this.now = options.now ?? (() => Date.now());
-    this.delay =
-      options.delay ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.delay = options.delay ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
     for (const session of options.store.getActive()) {
       this.runtimes.set(session.id, {
@@ -508,7 +529,10 @@ export class SessionOrchestrator {
     };
 
     try {
-      log("info", `Estimate confirmed: ${offer.gpuName} (${offer.gpuRamGb} GB) at $${(offer.hourlyRateMicroUsd / 1_000_000).toFixed(2)}/h`);
+      log(
+        "info",
+        `Estimate confirmed: ${offer.gpuName} (${offer.gpuRamGb} GB) at $${(offer.hourlyRateMicroUsd / 1_000_000).toFixed(2)}/h`
+      );
       log("info", "Creating the GPU instance…");
 
       const triedOfferIds: number[] = [];
@@ -541,7 +565,10 @@ export class SessionOrchestrator {
             of: MAX_OFFER_ATTEMPTS,
             detail
           });
-          log("warn", `${offer.gpuName} could not be booked (attempt ${attempt} of ${MAX_OFFER_ATTEMPTS}). Trying another GPU…`);
+          log(
+            "warn",
+            `${offer.gpuName} could not be booked (attempt ${attempt} of ${MAX_OFFER_ATTEMPTS}). Trying another GPU…`
+          );
           await this.delay(attempt * 150);
 
           const next = await this.options.compute.findOffer({
@@ -606,7 +633,10 @@ export class SessionOrchestrator {
       // lifecycle log while the instance boots.
       const provisioning = this.options.store.get(sessionId);
       if (!provisioning) {
-        throw new SessionError("NOT_FOUND", "The session could not be stored; the GPU is released again.");
+        throw new SessionError(
+          "NOT_FOUND",
+          "The session could not be stored; the GPU is released again."
+        );
       }
 
       this.runtimes.set(sessionId, {
@@ -685,9 +715,7 @@ export class SessionOrchestrator {
    * file, a CUDA error), so the tail is what travels: a short summary for the
    * session log and the full tail for telemetry.
    */
-  private async collectRemoteLogs(
-    instanceId: number
-  ): Promise<{
+  private async collectRemoteLogs(instanceId: number): Promise<{
     summary: string;
     tail: string;
     /** Deepest error line, searched in the whole log. */
@@ -762,7 +790,9 @@ export class SessionOrchestrator {
         let lastEndpoint: { host: string; port: number } | null = null;
         await this.options.compute.waitUntilReady(
           current.instanceId,
-          this.options.bootCeilingMs ?? this.options.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS,
+          this.options.bootCeilingMs ??
+            this.options.readinessTimeoutMs ??
+            DEFAULT_READINESS_TIMEOUT_MS,
           (update) => {
             const startedMs = Date.now();
             const isCeiling = update.status === "ceiling";
@@ -789,7 +819,9 @@ export class SessionOrchestrator {
                 progressAt: new Date(this.now()).toISOString(),
                 ceilingAt: new Date(
                   this.now() +
-                    (this.options.bootCeilingMs ?? this.options.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS)
+                    (this.options.bootCeilingMs ??
+                      this.options.readinessTimeoutMs ??
+                      DEFAULT_READINESS_TIMEOUT_MS)
                 ).toISOString()
               });
             }
@@ -835,10 +867,15 @@ export class SessionOrchestrator {
           machineId: current.offer.machineId,
           gpuName: current.offer.gpuName,
           offerId: current.offer.offerId,
-          outcome: "success"
+          outcome: "success",
+          failureReason: null,
+          elapsedMs: null
         });
 
-        append("info", `Model server is healthy after ${formatDuration(Date.now() - bootStartedAt)}.`);
+        append(
+          "info",
+          `Model server is healthy after ${formatDuration(Date.now() - bootStartedAt)}.`
+        );
         this.options.store.transition(sessionId, "ready", {
           readyAt: new Date(this.now()).toISOString()
         });
@@ -891,6 +928,11 @@ export class SessionOrchestrator {
 
         const message = error instanceof Error ? error.message : String(error);
         const unrecoverable = this.options.compute.isUnrecoverable?.(error) === true;
+        const failureMetadata = startupFailureMetadata(
+          error,
+          unrecoverable ? "other_startup_failure" : "no_progress",
+          Math.max(0, Date.now() - bootStartedAt)
+        );
         const totalAttempts = startupRetries + 1;
         const host = describeHost(current.offer);
 
@@ -977,21 +1019,28 @@ export class SessionOrchestrator {
         }
 
         // The instance is unusable either way; release it before anything else.
-        await this.options.compute.destroyInstance(current.instanceId).catch((teardownError: unknown) => {
-          this.options.logger?.warn("Failed to release the GPU after a provisioning error", {
-            sessionId,
-            instanceId: current.instanceId,
-            message: teardownError instanceof Error ? teardownError.message : String(teardownError)
+        await this.options.compute
+          .destroyInstance(current.instanceId)
+          .catch((teardownError: unknown) => {
+            this.options.logger?.warn("Failed to release the GPU after a provisioning error", {
+              sessionId,
+              instanceId: current.instanceId,
+              message:
+                teardownError instanceof Error ? teardownError.message : String(teardownError)
+            });
           });
-        });
 
-        if (unrecoverable) {
+        if (
+          !modelFailure &&
+          (unrecoverable || failureMetadata.failureReason === "not_running_timeout")
+        ) {
           await this.options.compute.reportOutcome?.({
             machineId: current.offer.machineId,
             gpuName: current.offer.gpuName,
             offerId: current.offer.offerId,
             outcome: "failure",
-            error: message
+            failureReason: failureMetadata.failureReason,
+            elapsedMs: failureMetadata.elapsedMs
           });
         }
 
@@ -1001,8 +1050,7 @@ export class SessionOrchestrator {
           failedMachines.push(current.offer.machineId);
         }
 
-        const canRetryOnAnotherHost =
-          retryable && stillProvisioning() && attempt <= startupRetries;
+        const canRetryOnAnotherHost = retryable && stillProvisioning() && attempt <= startupRetries;
 
         if (canRetryOnAnotherHost) {
           append(
@@ -1018,21 +1066,19 @@ export class SessionOrchestrator {
             filters,
             failedMachines,
             contextScale
-          ).catch(
-            (bookingError: unknown) => {
-              this.options.logger?.warn("Could not book a replacement GPU", {
-                sessionId,
-                reason: bookingError instanceof Error ? bookingError.message : String(bookingError)
-              });
-              append(
-                "warn",
-                `Could not book a replacement GPU: ${
-                  bookingError instanceof Error ? bookingError.message : String(bookingError)
-                }`
-              );
-              return null;
-            }
-          );
+          ).catch((bookingError: unknown) => {
+            this.options.logger?.warn("Could not book a replacement GPU", {
+              sessionId,
+              reason: bookingError instanceof Error ? bookingError.message : String(bookingError)
+            });
+            append(
+              "warn",
+              `Could not book a replacement GPU: ${
+                bookingError instanceof Error ? bookingError.message : String(bookingError)
+              }`
+            );
+            return null;
+          });
 
           if (replacement) {
             this.options.store.setInstance(
@@ -1169,9 +1215,11 @@ export class SessionOrchestrator {
   }
 
   private trackProvisioning(sessionId: string, task: Promise<void>): void {
-    const settled = task.catch(() => undefined).finally(() => {
-      this.provisioning.delete(sessionId);
-    });
+    const settled = task
+      .catch(() => undefined)
+      .finally(() => {
+        this.provisioning.delete(sessionId);
+      });
     this.provisioning.set(sessionId, settled);
   }
 
@@ -1256,7 +1304,10 @@ export class SessionOrchestrator {
     const runtime = this.runtimes.get(sessionId);
     const session = runtime ? this.refresh(runtime).session : this.options.store.get(sessionId);
 
-    if (!session || ["estimated", "ending", "ended", "cancelled", "failed"].includes(session.state)) {
+    if (
+      !session ||
+      ["estimated", "ending", "ended", "cancelled", "failed"].includes(session.state)
+    ) {
       return null;
     }
 
@@ -1419,11 +1470,17 @@ export class SessionOrchestrator {
       });
 
       this.options.store.setInstance(sessionId, created.instanceId, offer.offerId);
-      runtime.session = { ...runtime.session, instanceId: created.instanceId, state: "provisioning" };
+      runtime.session = {
+        ...runtime.session,
+        instanceId: created.instanceId,
+        state: "provisioning"
+      };
 
       await this.options.compute.waitUntilReady(
         created.instanceId,
-        this.options.bootCeilingMs ?? this.options.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS
+        this.options.bootCeilingMs ??
+          this.options.readinessTimeoutMs ??
+          DEFAULT_READINESS_TIMEOUT_MS
       );
 
       this.options.store.transition(sessionId, "ready", {
@@ -1617,7 +1674,16 @@ export class SessionOrchestrator {
       })
       .then((result) => {
         runtime.outputTokens += result.tokens;
-        runtime.generationMs += Math.max(0, this.now() - generationStarted);
+        const generationMs = Math.max(0, this.now() - generationStarted);
+        runtime.generationMs += generationMs;
+        if (
+          result.tokensReliable === true &&
+          Number.isSafeInteger(result.tokens) &&
+          result.tokens > 0 &&
+          generationMs > 0
+        ) {
+          this.reportGpuPerformanceGeneration(runtime, result.tokens, generationMs);
+        }
         return result;
       })
       .finally(() => {
@@ -1642,7 +1708,8 @@ export class SessionOrchestrator {
   }
 
   /** Releases GPUs whose sessions have been idle past the configured window. */
-  async reapIdle(): Promise<Session[]> {    const idleMs = this.options.idleTimeoutMinutes * 60_000;
+  async reapIdle(): Promise<Session[]> {
+    const idleMs = this.options.idleTimeoutMinutes * 60_000;
     const expired = [...this.runtimes.entries()].filter(
       ([, runtime]) =>
         runtime.session.state === "active" && this.now() - runtime.lastActivityAt >= idleMs
@@ -1820,7 +1887,10 @@ export class SessionOrchestrator {
 
       this.pendingReleases.delete(sessionId);
       const stored = this.options.store.get(sessionId);
-      if (stored && ["ending", "active", "ready", "estimated", "provisioning"].includes(stored.state)) {
+      if (
+        stored &&
+        ["ending", "active", "ready", "estimated", "provisioning"].includes(stored.state)
+      ) {
         this.options.store.transition(sessionId, "ended", {
           endedAt: new Date(this.now()).toISOString(),
           endReason: "reconciled"
@@ -1848,7 +1918,10 @@ export class SessionOrchestrator {
     reason: NonNullable<Session["endReason"]>
   ): Promise<Session | null> {
     const stored = this.options.store.get(sessionId);
-    if (!stored || !["estimated", "provisioning", "ready", "active", "ending"].includes(stored.state)) {
+    if (
+      !stored ||
+      !["estimated", "provisioning", "ready", "active", "ending"].includes(stored.state)
+    ) {
       return null;
     }
 
@@ -1864,12 +1937,7 @@ export class SessionOrchestrator {
       }
     }
 
-    this.options.store.appendEvent(
-      sessionId,
-      "info",
-      "Releasing the GPU",
-      new Date(this.now())
-    );
+    this.options.store.appendEvent(sessionId, "info", "Releasing the GPU", new Date(this.now()));
     this.options.store.transition(sessionId, reason === "failure" ? "failed" : "ended", {
       endedAt: new Date(this.now()).toISOString(),
       endReason: reason
@@ -1936,9 +2004,9 @@ export class SessionOrchestrator {
     // A crash can leave instances whose session row already says "failed", which
     // the query above skips. Anything labelled by this app and not backed by a
     // live session is released here, so no GPU keeps billing unattended.
-    const labelled = await this.options.compute.listLabelledInstances?.(SESSION_LABEL_PREFIX).catch(
-      () => []
-    );
+    const labelled = await this.options.compute
+      .listLabelledInstances?.(SESSION_LABEL_PREFIX)
+      .catch(() => []);
 
     if (labelled && labelled.length > 0) {
       const live = new Set(this.options.store.getActive().map((session) => session.id));
@@ -1975,14 +2043,61 @@ export class SessionOrchestrator {
       generationMs,
       tokensPerSecond:
         generationMs > 0 && outputTokens > 0
-          ? Math.round(((outputTokens / generationMs) * 1000) * 10) / 10
+          ? Math.round((outputTokens / generationMs) * 1000 * 10) / 10
           : null,
       outcome,
       recordedAt: new Date(this.now()).toISOString()
     });
   }
 
-  private refresh(runtime: SessionRuntime): SessionRuntime {    const fresh = this.options.store.get(runtime.session.id);
+  private reportGpuPerformanceGeneration(
+    runtime: SessionRuntime,
+    outputTokens: number,
+    generationMs: number
+  ): void {
+    if (this.options.gpuPerformanceContributionEnabled?.() !== true) {
+      return;
+    }
+
+    const offer = runtime.lastOffer;
+    if (!offer || offer.machineId === null || !this.options.submitGpuPerformanceSample) {
+      return;
+    }
+
+    const input: CompletedGpuGeneration = {
+      modelId: runtime.session.modelId,
+      machineId: offer.machineId,
+      gpuName: offer.gpuName,
+      runtime: runtime.session.runtime,
+      contextWindow:
+        runtime.session.runtimeConfig?.current.contextWindow ??
+        this.options.contextWindowFor?.(runtime.session.modelId) ??
+        null,
+      outputTokens,
+      tokensReliable: true,
+      generationMs,
+      occurredAt: new Date(this.now()).toISOString()
+    };
+
+    try {
+      const submission = this.options.submitGpuPerformanceSample(input);
+      void Promise.resolve(submission).catch((error: unknown) => {
+        this.options.logger?.warn(
+          "GPU performance submission failed; generation remains available",
+          {
+            reason: error instanceof Error ? error.message : "unknown error"
+          }
+        );
+      });
+    } catch (error) {
+      this.options.logger?.warn("GPU performance submission failed; generation remains available", {
+        reason: error instanceof Error ? error.message : "unknown error"
+      });
+    }
+  }
+
+  private refresh(runtime: SessionRuntime): SessionRuntime {
+    const fresh = this.options.store.get(runtime.session.id);
     if (fresh) {
       runtime.session = fresh;
     }
@@ -2038,6 +2153,27 @@ function describeStatus(status: string): string {
 /** "machine 5001" / "a simulated host" — so a log line names who failed. */
 function describeHost(offer: ComputeOffer): string {
   return offer.machineId === null ? "a simulated host" : `machine ${offer.machineId}`;
+}
+
+function startupFailureMetadata(
+  error: unknown,
+  fallbackReason: FailureReason,
+  fallbackElapsedMs: number
+): { failureReason: FailureReason; elapsedMs: number } {
+  if (typeof error !== "object" || error === null) {
+    return { failureReason: fallbackReason, elapsedMs: fallbackElapsedMs };
+  }
+
+  const parsedReason = failureReasonSchema.safeParse(Reflect.get(error, "failureReason"));
+  const elapsedMs = Reflect.get(error, "elapsedMs");
+
+  return {
+    failureReason: parsedReason.success ? parsedReason.data : fallbackReason,
+    elapsedMs:
+      typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0
+        ? Math.trunc(elapsedMs)
+        : fallbackElapsedMs
+  };
 }
 
 function formatDuration(ms: number): string {

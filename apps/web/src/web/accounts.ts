@@ -18,7 +18,10 @@ import { CredentialStore } from "../main/services/credentials/store";
 import { EncryptedSecretVault } from "../main/services/credentials/vault";
 import { SessionOrchestrator } from "../main/services/sessions/orchestrator";
 import { SessionStore } from "../main/services/sessions/store";
-import { createMockComputeProvider, createMockInference } from "../main/services/providers/mock-runtime";
+import {
+  createMockComputeProvider,
+  createMockInference
+} from "../main/services/providers/mock-runtime";
 import { createVastComputeProvider } from "../main/services/providers/vastai/compute-provider";
 import { createProviderRouter } from "../main/services/providers/provider-router";
 import { createPortalUseCaseReader } from "../main/services/catalogue/portal-use-cases";
@@ -36,6 +39,12 @@ import {
   ProviderHealthMonitor
 } from "../main/services/health/monitor";
 import type { GpuReputationClient } from "../main/services/gpu/reputation";
+import {
+  buildGpuPerformanceSample,
+  normalizeGpuQuantizationBand,
+  normalizeGpuWorkloadProfile,
+  type GpuPerformanceClient
+} from "../main/services/gpu/performance";
 import { IpcRegistry } from "../main/ipc/registry";
 import { registerSettingsHandlers } from "../main/ipc/settings";
 import { registerWorkspaceHandlers } from "../main/ipc/workspace";
@@ -63,6 +72,7 @@ export interface AccountRuntimeOptions {
   catalogue: CatalogueService;
   catalogueRepository: CatalogueRepository;
   reputation: GpuReputationClient;
+  performance: GpuPerformanceClient;
   providerMode: "live" | "mock";
   /** `MAIA_PORTAL_URL`; absent means this deployment curates no basic-mode cards. */
   portalUrl?: string | null;
@@ -130,6 +140,23 @@ export async function createAccountRuntime(
         getFilters: () => settings.get().gpuFilters,
         getReputations: () => options.reputation.snapshot(),
         reportOutcome: (input) => options.reputation.report(input),
+        getWorkloadProfile: async (modelId) => {
+          const model = options.catalogueRepository.get(modelId);
+          const artifacts = options.catalogueRepository.getArtifacts(modelId);
+          const runtime =
+            resolveEngine(modelId, options.catalogue.supportFor(modelId)?.engine, artifacts) ??
+            "vllm";
+          return normalizeGpuWorkloadProfile({
+            modelType: capabilityForPipelineTag(model?.pipelineTag ?? null) ?? "text",
+            parameterCount: model?.parameterCount ?? null,
+            runtime,
+            quantizationBand: normalizeGpuQuantizationBand(
+              artifacts.find((artifact) => artifact.format === "gguf")?.path ?? null
+            ),
+            contextWindow: model?.contextWindow ?? null
+          });
+        },
+        getPerformanceSummaries: (profile) => options.performance.lookup(profile),
         getModelPlan: createModelPlanResolver({
           artifacts: (modelId) => options.catalogueRepository.getArtifacts(modelId),
           loadDetail: (modelId) => options.catalogue.detail(modelId),
@@ -143,7 +170,8 @@ export async function createAccountRuntime(
               options.catalogueRepository.getArtifacts(modelId)
             )
         }),
-        readyTimeoutMs: (options.bootCeilingMinutes ?? options.readinessTimeoutMinutes ?? 60) * 60_000,
+        readyTimeoutMs:
+          (options.bootCeilingMinutes ?? options.readinessTimeoutMinutes ?? 60) * 60_000,
         ...(options.bootQuietMinutes !== undefined
           ? { quietWindowMs: options.bootQuietMinutes * 60_000 }
           : {}),
@@ -196,8 +224,7 @@ export async function createAccountRuntime(
   const simulated = options.providerMode === "mock";
 
   const health = new ProviderHealthMonitor({
-    hasHuggingFace: async () =>
-      simulated || Boolean(await credentials.get("huggingface")),
+    hasHuggingFace: async () => simulated || Boolean(await credentials.get("huggingface")),
     hasVastai: async () => simulated || Boolean(await credentials.get("vastai")),
     verifyVastai: async () => {
       if (simulated) {
@@ -239,7 +266,8 @@ export async function createAccountRuntime(
     compute,
     inference,
     idleTimeoutMinutes: options.idleTimeoutMinutes ?? 10,
-    readinessTimeoutMs: (options.bootCeilingMinutes ?? options.readinessTimeoutMinutes ?? 60) * 60_000,
+    readinessTimeoutMs:
+      (options.bootCeilingMinutes ?? options.readinessTimeoutMinutes ?? 60) * 60_000,
     bootCeilingMs: (options.bootCeilingMinutes ?? options.readinessTimeoutMinutes ?? 60) * 60_000,
     ...(options.bootQuietMinutes !== undefined
       ? { bootQuietWindowMs: options.bootQuietMinutes * 60_000 }
@@ -264,8 +292,28 @@ export async function createAccountRuntime(
         options.catalogue.supportFor(modelId)?.engine,
         options.catalogueRepository.getArtifacts(modelId)
       ) ?? "vllm",
-    contextWindowFor: (modelId) =>
-      options.catalogueRepository.get(modelId)?.contextWindow ?? null,
+    gpuPerformanceContributionEnabled: () => settings.get().gpuPerformanceContribution,
+    submitGpuPerformanceSample: async (input) => {
+      const model = options.catalogueRepository.get(input.modelId);
+      const artifacts = options.catalogueRepository.getArtifacts(input.modelId);
+      const sample = buildGpuPerformanceSample({
+        machineId: input.machineId,
+        gpuName: input.gpuName,
+        modelType: capabilityForPipelineTag(model?.pipelineTag ?? null),
+        parameterCount: model?.parameterCount ?? null,
+        runtime: input.runtime,
+        quantization: artifacts.find((artifact) => artifact.format === "gguf")?.path ?? null,
+        contextWindow: model?.contextWindow ?? input.contextWindow,
+        outputTokens: input.outputTokens,
+        tokensReliable: input.tokensReliable,
+        generationMs: input.generationMs,
+        occurredAt: input.occurredAt
+      });
+      if (sample) {
+        await options.performance.submit(sample);
+      }
+    },
+    contextWindowFor: (modelId) => options.catalogueRepository.get(modelId)?.contextWindow ?? null,
     runtimeLimitsFor: ({ modelId, gpuRamGb, contextWindow, maxConcurrentRequests }) => {
       const model = options.catalogueRepository.get(modelId);
       const engine =
@@ -400,7 +448,9 @@ export async function createAccountRuntime(
         details.push(`ports: ${JSON.stringify(ports)}`);
       }
     } catch (error) {
-      details.push(`instance details unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      details.push(
+        `instance details unavailable: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
 
     const daemon = await client.getInstanceLogs(instanceId, { tail: payload.tail, daemon: true });
@@ -443,12 +493,18 @@ export async function createAccountRuntime(
 
         if (provider === "vastai") {
           const ok = await new VastAiClient(secret).testConnection();
-          return { ok, message: ok ? "vast.ai accepted the API key." : "vast.ai rejected the API key." };
+          return {
+            ok,
+            message: ok ? "vast.ai accepted the API key." : "vast.ai rejected the API key."
+          };
         }
 
         return { ok: false, message: `${provider} connection tests are not wired yet.` };
       } catch (error) {
-        return { ok: false, message: error instanceof Error ? error.message : `${provider} request failed` };
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : `${provider} request failed`
+        };
       }
     }
   });
@@ -524,7 +580,9 @@ export async function createAccountRuntime(
     hasLiveSessions() {
       return sessions
         .listSessions()
-        .some((session) => ["estimated", "provisioning", "ready", "active"].includes(session.state));
+        .some((session) =>
+          ["estimated", "provisioning", "ready", "active"].includes(session.state)
+        );
     },
     async endSessions(reason) {
       clearInterval(idleTimer);

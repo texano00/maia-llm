@@ -12,6 +12,7 @@ import { registerUsageRoutes } from "./usage.js";
 import { startCatalogueRefreshJob } from "./jobs/catalogue-refresh.js";
 import { registerPortalAuthRoutes } from "./portal-auth-routes.js";
 import { registerReputationRoutes } from "./reputation.js";
+import { registerGpuPerformanceRoutes } from "./gpu-performance-routes.js";
 import type { InternalAccountsApi } from "./services/internal-client.js";
 
 export interface BuildServerOptions {
@@ -72,6 +73,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   registerDiagnosticsRoutes(app, context.telemetry, authorize ? { authorize } : {});
   registerReputationRoutes(app, context.gpus);
+  registerGpuPerformanceRoutes(app, {
+    service: context.gpuPerformance,
+    internalToken: context.config.internalToken,
+  });
   registerFailureRoutes(app, context.failures, authorize ? { authorize } : {});
   if (context.config.usageEnabled) {
     registerUsageRoutes(app, context.usage, authorize ? { authorize } : {});
@@ -86,6 +91,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     useCases: context.useCaseAdmin,
     snapshot: context.snapshot,
     db: context.db,
+    gpus: context.gpus,
+    gpuInsights: context.gpuInsights,
     internal: options.internal ?? context.internal,
     version: context.config.version,
     ...(options.now ? { now: options.now } : {})

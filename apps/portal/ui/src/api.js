@@ -66,6 +66,25 @@ export const listAccounts = (params = {}) => {
 
 export const versionInfo = () => api("/admin-api/version");
 
+export const gpuInsights = (params = {}) => {
+  const query = new URLSearchParams();
+  query.set("days", String(params.days ?? 30));
+  if (params.machineId) {
+    query.set("machineId", String(params.machineId));
+  }
+  for (const key of ["modelType", "parameterBand", "runtime", "quantizationBand", "contextBand"]) {
+    if (params[key]) {
+      query.set(key, params[key]);
+    }
+  }
+  return api(`/admin-api/gpu-insights?${query.toString()}`);
+};
+
+export const clearGpuQuarantine = (machineId) =>
+  api(`/admin-api/gpu-insights/machines/${encodeURIComponent(String(machineId))}/clear-quarantine`, {
+    method: "POST"
+  });
+
 export const accountDetail = (accountId, params = {}) => {
   const query = new URLSearchParams();
   query.set("windowDays", String(params.windowDays ?? 30));

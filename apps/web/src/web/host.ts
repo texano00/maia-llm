@@ -18,6 +18,7 @@ import { createHuggingFaceSource } from "../main/services/catalogue/huggingface-
 import { createPortalCatalogueSource } from "../main/services/catalogue/portal-source";
 import { createCompositeCatalogueSource } from "../main/services/catalogue/composite-source";
 import { GpuReputationClient } from "../main/services/gpu/reputation";
+import { GpuPerformanceClient } from "../main/services/gpu/performance";
 import type { IpcRegistry } from "../main/ipc/registry";
 import { createAccountRuntime, type AccountRuntime, type WebLogger } from "./accounts";
 import { createPublicRegistry } from "./public";
@@ -210,6 +211,11 @@ export async function createWebPlatform(options: WebPlatformOptions): Promise<We
     getBaseUrl: () => env.MAIA_REPUTATION_URL ?? "https://api.maiallm.com",
     logger
   });
+  const performance = new GpuPerformanceClient({
+    getBaseUrl: () => env.MAIA_REPUTATION_URL ?? "https://api.maiallm.com",
+    getInternalToken: () => env.MAIA_INTERNAL_TOKEN,
+    logger
+  });
 
   const { key: credentialKey } = loadCredentialKey({ env, logger });
   const imagesDir = join(dirname(options.databasePath), "images");
@@ -222,6 +228,7 @@ export async function createWebPlatform(options: WebPlatformOptions): Promise<We
       catalogue,
       catalogueRepository,
       reputation,
+      performance,
       providerMode: options.providerMode,
       portalUrl,
       credentialKey,

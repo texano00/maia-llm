@@ -1,4 +1,12 @@
-import type { GpuFilters } from "@maia/contracts";
+import {
+  gpuPerformanceLookupResponseSchema,
+  gpuWorkloadProfileSchema,
+  type GpuFilters,
+  type GpuPerformanceSummary,
+  type GpuReputation,
+  type GpuReport,
+  type GpuWorkloadProfile,
+} from "@maia/contracts";
 import type { ComputeOffer, ComputeProvider } from "../../sessions/orchestrator";
 import { VLLM_IMAGE, type LaunchPlan } from "../../inference/launch-plan";
 import {
@@ -6,13 +14,9 @@ import {
   classifyFatal,
   progressSignature,
   stripAnsi,
-  summarizeBootLog
+  summarizeBootLog,
 } from "../../sessions/boot-log";
-import {
-  describeCeiling,
-  isGoneStatus,
-  probeInference
-} from "../../sessions/readiness";
+import { describeCeiling, isGoneStatus, probeInference } from "../../sessions/readiness";
 import {
   buildSearchQuery,
   classifyOffer,
@@ -20,13 +24,15 @@ import {
   estimateGpuRamGb,
   isInstanceStartFailureMessage,
   isOfferUnavailableError,
+  readCountry,
   readMappedPort,
   readPublicHost,
   toComputeOffer,
   VastAiClient,
-  type VastAiInstancePayload
+  type VastAiOfferPayload,
+  type VastAiInstancePayload,
 } from "./client";
-import type { GpuOutcome, GpuReputation, ReleaseReason } from "@maia/contracts";
+import type { FailureReason, ReleaseReason } from "@maia/contracts";
 
 export interface VastComputeProviderOptions {
   getApiKey: () => Promise<string | undefined>;
@@ -35,14 +41,19 @@ export interface VastComputeProviderOptions {
   getFilters?: () => GpuFilters | undefined;
   /** Shared verdicts: machines that failed to start are skipped, good ones win ties. */
   getReputations?: () => Promise<Map<number, GpuReputation>>;
+  /** One normalized profile is resolved per offer search, never per offer. */
+  getWorkloadProfile?: (
+    modelId: string,
+    parameterCount: number | null,
+  ) => GpuWorkloadProfile | Promise<GpuWorkloadProfile>;
+  /** Batched, cached summaries for the current workload profile. */
+  getPerformanceSummaries?: (profile: GpuWorkloadProfile) => Promise<GpuPerformanceSummary[]>;
   /** Records the outcome of a provisioning attempt for every workspace to see. */
-  reportOutcome?: (input: {
-    machineId: number | null;
-    gpuName: string;
-    outcome: GpuOutcome;
-    offerId?: number;
-    error?: string;
-  }) => Promise<void>;
+  reportOutcome?: (
+    input: {
+      machineId: number | null;
+    } & GpuReport,
+  ) => Promise<void>;
   containerImage?: string;
   /** Overrides the disk size derived from the model size. */
   diskGb?: number;
@@ -55,7 +66,7 @@ export interface VastComputeProviderOptions {
     offer: ComputeOffer,
     contextScale?: number,
     apiKey?: string,
-    runtime?: { contextWindow?: number; maxConcurrentRequests?: number }
+    runtime?: { contextWindow?: number; maxConcurrentRequests?: number },
   ) => Promise<LaunchPlan>;
   /**
    * The per-attempt ceiling in minutes, used for the *report* that says a boot
@@ -118,7 +129,12 @@ export interface VastComputeProviderOptions {
   pause?: (ms: number) => Promise<void>;
   /** Injectable for tests; defaults to a live client built from the stored key. */
   clientFactory?: (apiKey: string) => VastAiClient;
-  logger?: { info(message: string, context?: Record<string, unknown>): void; warn(message: string, context?: Record<string, unknown>): void } | undefined;
+  logger?:
+    | {
+        info(message: string, context?: Record<string, unknown>): void;
+        warn(message: string, context?: Record<string, unknown>): void;
+      }
+    | undefined;
 }
 
 export interface InstanceEndpoint {
@@ -136,10 +152,13 @@ export interface ProvisioningProgress {
 
 /** The container can never start on this host; another machine must be booked. */
 export class InstanceStartError extends Error {
+  readonly failureReason: FailureReason = "container_start";
+  readonly elapsedMs: number | null = null;
+
   constructor(
     message: string,
     public readonly instanceId: number,
-    public readonly releaseReason: ReleaseReason = "start_failed"
+    public readonly releaseReason: ReleaseReason = "start_failed",
   ) {
     super(message);
     this.name = "InstanceStartError";
@@ -155,7 +174,11 @@ export class InstanceStartTimeoutError extends Error {
   constructor(
     message: string,
     public readonly instanceId: number,
-    public readonly releaseReason: ReleaseReason = "no_progress"
+    public readonly releaseReason: ReleaseReason = "no_progress",
+    public readonly failureReason: FailureReason = releaseReason === "instance_gone"
+      ? "instance_terminal"
+      : "no_progress",
+    public readonly elapsedMs: number | null = null,
   ) {
     super(message);
     this.name = "InstanceStartTimeoutError";
@@ -207,7 +230,12 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
       await options.reportOutcome?.(input);
     },
 
-    async findOffer({ modelId, filters, excludeOfferIds, excludeMachineIds }): Promise<ComputeOffer | null> {
+    async findOffer({
+      modelId,
+      filters,
+      excludeOfferIds,
+      excludeMachineIds,
+    }): Promise<ComputeOffer | null> {
       const api = await client();
       const parameterCount = await options.getParameterCount(modelId);
       const gpuRamGb = estimateGpuRamGb(parameterCount);
@@ -221,15 +249,25 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           gpu_ram_gb: gpuRamGb,
           maxHourlyMicroUsd: effectiveFilters?.maxHourlyMicroUsd ?? null,
           filters: effectiveFilters,
-          minDiskGb: diskGb
-        })
+          minDiskGb: diskGb,
+        }),
       );
 
       // Offers whose machine is not rentable stay listed but cannot be booked;
       // asking for one answers `400 no_such_ask`. Slow hosts are dropped by the
       // configured startup gates, and Volta cards cannot run vLLM at all.
-      const verdicts = new Map(offers.map((offer) => [offer.id, classifyOffer(offer, effectiveFilters)]));
-      const bookable = offers.filter((offer) => verdicts.get(offer.id) === "bookable");
+      const verdicts = new Map(
+        offers.map((offer) => [offer.id, classifyOffer(offer, effectiveFilters)]),
+      );
+      const bookable = offers.filter(
+        (offer) =>
+          verdicts.get(offer.id) === "bookable" &&
+          satisfiesOfferHardFilters(offer, {
+            gpuRamGb,
+            diskGb,
+            filters: effectiveFilters,
+          }),
+      );
       const rejected = { notRentable: 0, unsupportedCapability: 0, tooSlow: 0 };
       for (const verdict of verdicts.values()) {
         if (verdict === "not-rentable") rejected.notRentable += 1;
@@ -239,11 +277,16 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
 
       // Shared reputation: a machine that failed to start is never rented again
       // while its verdict is fresh, and known-good machines win ties on price.
-      const reputations = (await options.getReputations?.()) ?? new Map<number, GpuReputation>();
+      let reputations = new Map<number, GpuReputation>();
+      try {
+        reputations = (await options.getReputations?.()) ?? reputations;
+      } catch {
+        options.logger?.warn("GPU reputation unavailable; using neutral reliability ranking");
+      }
       const unstable = new Set(
         [...reputations.values()]
           .filter((record) => record.status === "unstable")
-          .map((record) => record.machineId)
+          .map((record) => record.machineId),
       );
       const rank = (machineId: number | null): number => {
         if (machineId === null) {
@@ -262,15 +305,39 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
         .filter((offer): offer is ComputeOffer => offer !== null)
         .filter((offer) => !excluded.has(offer.offerId))
         .filter((offer) => offer.machineId === null || !unstable.has(offer.machineId))
-        .filter((offer) => offer.machineId === null || !excludedMachines.has(offer.machineId))
-        .sort(
-          (left, right) =>
-            rank(left.machineId) - rank(right.machineId) ||
-            left.hourlyRateMicroUsd - right.hourlyRateMicroUsd ||
-            (reliability.get(right.offerId) ?? 0) - (reliability.get(left.offerId) ?? 0)
-        );
+        .filter((offer) => offer.machineId === null || !excludedMachines.has(offer.machineId));
+      const baseComparator = (left: ComputeOffer, right: ComputeOffer): number =>
+        rank(left.machineId) - rank(right.machineId) ||
+        left.hourlyRateMicroUsd - right.hourlyRateMicroUsd ||
+        (reliability.get(right.offerId) ?? 0) - (reliability.get(left.offerId) ?? 0);
 
-      const [best] = mapped;
+      let summaries: GpuPerformanceSummary[] = [];
+      if (mapped.length > 1 && options.getWorkloadProfile && options.getPerformanceSummaries) {
+        try {
+          const parsedProfile = gpuWorkloadProfileSchema.safeParse(
+            await options.getWorkloadProfile(modelId, parameterCount),
+          );
+          if (!parsedProfile.success) {
+            throw new Error("invalid workload profile");
+          }
+
+          const parsedSummaries = gpuPerformanceLookupResponseSchema.safeParse({
+            summaries: await options.getPerformanceSummaries(parsedProfile.data),
+          });
+          if (!parsedSummaries.success) {
+            throw new Error("invalid performance summaries");
+          }
+
+          summaries = parsedSummaries.data.summaries.filter((summary) =>
+            matchesWorkloadProfile(summary, parsedProfile.data),
+          );
+        } catch {
+          options.logger?.warn("GPU performance unavailable; using neutral throughput ranking");
+        }
+      }
+
+      const ranked = rankComparableThroughput(mapped, summaries, baseComparator);
+      const [best] = ranked;
       options.logger?.info("vast.ai offer search finished", {
         modelId,
         gpuRamGb,
@@ -282,11 +349,11 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
         skippedUnstable: bookable.filter((offer) =>
           offer.machine_id !== null && offer.machine_id !== undefined
             ? unstable.has(offer.machine_id)
-            : false
+            : false,
         ).length,
-        candidates: mapped.length,
+        candidates: ranked.length,
         chosenMachine: best?.machineId ?? null,
-        chosenRank: best ? rank(best.machineId) : null
+        chosenRank: best ? rank(best.machineId) : null,
       });
 
       return best ?? null;
@@ -296,13 +363,14 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
       const api = await client();
       const hfToken = await options.getHfToken?.();
       const parameterCount = await options.getParameterCount(context.modelId);
-      const plan = (await options.getModelPlan?.(
-        context.modelId,
-        offer,
-        context.contextScale,
-        context.apiKey,
-        context.runtime
-      )) ?? fallbackVllmPlan(context.modelId);
+      const plan =
+        (await options.getModelPlan?.(
+          context.modelId,
+          offer,
+          context.contextScale,
+          context.apiKey,
+          context.runtime,
+        )) ?? fallbackVllmPlan(context.modelId);
 
       // `onstart` only runs as a shell script under Vast's SSH/Jupyter entrypoint.
       // With `runtype: "args"` the field becomes the container command verbatim,
@@ -334,12 +402,12 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           // long form. Setting both costs nothing and gated repositories need
           // whichever engine ends up running.
           ...(hfToken ? { HF_TOKEN: hfToken, HUGGING_FACE_HUB_TOKEN: hfToken } : {}),
-          ...plan.env
+          ...plan.env,
         },
         ...(launchScript
           ? { runtype: "ssh_direct" as const, onstart: launchScript }
           : { runtype: "args" as const, args: plan.args }),
-        port: 8000
+        port: 8000,
       });
 
       options.logger?.info("vast.ai instance requested", {
@@ -349,7 +417,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
         image: options.containerImage ?? plan.image,
         quantization: plan.quantization ?? null,
         contextLength: plan.limits?.maxModelLen ?? null,
-        weightsGb: Math.round(plan.weightsGb * 10) / 10
+        weightsGb: Math.round(plan.weightsGb * 10) / 10,
       });
       bootContext.set(instanceId, { modelId: context.modelId, apiKey: context.apiKey ?? "" });
       return { instanceId };
@@ -376,6 +444,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
       const logFetchTimeoutMs = options.logFetchTimeoutMs ?? 5_000;
       const aliveCheckIntervalMs = options.aliveCheckIntervalMs ?? 15_000;
       const unknownStatusTimeoutMs = options.unknownStatusTimeoutMs ?? 12 * 60_000;
+      const notRunningTimeoutMs = options.stallTimeoutMs ?? quietWindowMs;
       // Reports on the run card's own scale: the card calls a phase older than a
       // minute "not current", so an unreported-but-alive boot looks stalled.
       const phaseReportIntervalMs = options.phaseReportIntervalMs ?? 30_000;
@@ -404,6 +473,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
       };
       let ceilingReportedAt: number | null = null;
       let unknownSince: number | null = null;
+      let notRunningSince: number | null = null;
       // The engine's own sentence from a probe that was answered but not served.
       let engineDetail: string | null = null;
       let lastPhaseReportAt = 0;
@@ -459,7 +529,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           new Promise<null>((resolve) => {
             const timer = setTimeout(() => resolve(null), logFetchTimeoutMs);
             timer.unref?.();
-          })
+          }),
         ]);
         inspectLog(log);
       };
@@ -475,15 +545,42 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
             message: describeCeiling({
               elapsedMs: now() - startedAt,
               ceilingMs: ceiling,
-              phase: describePhase()
+              phase: describePhase(),
             }),
-            elapsedMs: now() - startedAt
+            elapsedMs: now() - startedAt,
           });
         }
       };
 
       for (;;) {
-        const instance = await api.getInstance(instanceId);
+        let instance: VastAiInstancePayload;
+        try {
+          instance = await api.getInstance(instanceId);
+        } catch {
+          options.logger?.warn("Vast.ai instance status poll failed; retrying", { instanceId });
+          await pause(pollInterval);
+          continue;
+        }
+
+        const lifecycleState = normalizeLifecycleStatus(instance.cur_state);
+        if (lifecycleState === "not_running") {
+          notRunningSince ??= now();
+          const elapsedMs = Math.max(0, now() - notRunningSince);
+          if (elapsedMs >= notRunningTimeoutMs) {
+            throw new InstanceStartTimeoutError(
+              `The GPU lifecycle remained not running for ${Math.round(
+                elapsedMs / 60_000,
+              )} minutes. The GPU was released.`,
+              instanceId,
+              "no_progress",
+              "not_running_timeout",
+              elapsedMs,
+            );
+          }
+        } else if (isActiveLifecycleStatus(lifecycleState)) {
+          notRunningSince = null;
+        }
+
         const status = instanceStatus(instance);
         const message = instance.status_msg ?? "";
 
@@ -491,7 +588,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
         if (isInstanceStartFailureMessage(instance.status_msg)) {
           throw new InstanceStartError(
             `The container could not start on this machine: ${instance.status_msg}`,
-            instanceId
+            instanceId,
           );
         }
 
@@ -505,7 +602,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           onProgress?.({
             status,
             message: message.length > 0 ? message : null,
-            elapsedMs: now() - startedAt
+            elapsedMs: now() - startedAt,
           });
         } else if (now() - lastReportAt >= progressIntervalMs) {
           // Nothing changed, but the boot is alive: say so rather than let the
@@ -514,7 +611,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           onProgress?.({
             status,
             message: message.length > 0 ? message : null,
-            elapsedMs: now() - startedAt
+            elapsedMs: now() - startedAt,
           });
         }
 
@@ -527,10 +624,10 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           if (now() - unknownSince > unknownStatusTimeoutMs) {
             throw new InstanceStartTimeoutError(
               `The GPU instance never became visible (${status}) after ${Math.round(
-                (now() - startedAt) / 60_000
+                (now() - startedAt) / 60_000,
               )} minutes.`,
               instanceId,
-              "instance_gone"
+              "instance_gone",
             );
           }
         } else {
@@ -541,7 +638,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           throw new InstanceStartTimeoutError(
             `The GPU instance stopped while starting up (${status}).`,
             instanceId,
-            "instance_gone"
+            "instance_gone",
           );
         }
 
@@ -565,19 +662,19 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
                 baseUrl: endpoint,
                 modelId: context.modelId,
                 apiKey: context.apiKey,
-                ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {})
+                ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
               });
 
               if (probe.kind === "serving") {
                 options.logger?.info("Model server is serving", {
                   instanceId,
                   port,
-                  models: probe.models
+                  models: probe.models,
                 });
                 onProgress?.({
                   status: "serving",
                   message: `${endpoint} (${probe.models.join(", ")})`,
-                  elapsedMs: now() - startedAt
+                  elapsedMs: now() - startedAt,
                 });
                 return;
               }
@@ -612,7 +709,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
                   throw new InstanceStartTimeoutError(
                     "The GPU instance disappeared while the model was loading. The GPU was released.",
                     instanceId,
-                    "instance_gone"
+                    "instance_gone",
                   );
                 }
 
@@ -623,7 +720,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
                       current.status_msg ? `: ${current.status_msg}` : ""
                     }). The GPU was released.`,
                     instanceId,
-                    "instance_gone"
+                    "instance_gone",
                   );
                 }
               }
@@ -634,7 +731,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
                     phase ? ` (last: ${phase})` : ""
                   }. The GPU was released.`,
                   instanceId,
-                  "no_progress"
+                  "no_progress",
                 );
               }
 
@@ -647,7 +744,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
                 onProgress?.({
                   status: "starting",
                   message: describePhase(),
-                  elapsedMs: now() - startedAt
+                  elapsedMs: now() - startedAt,
                 });
               }
 
@@ -674,7 +771,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
                 phase ? ` (last: ${phase})` : ""
               }. The GPU was released.`,
               instanceId,
-              "no_progress"
+              "no_progress",
             );
           }
 
@@ -687,7 +784,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
             onProgress?.({
               status: "starting",
               message: describePhase(),
-              elapsedMs: now() - startedAt
+              elapsedMs: now() - startedAt,
             });
           }
         } else {
@@ -696,10 +793,10 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
           if (!containerStarted && now() - lastProgressAt > quietWindowMs) {
             throw new InstanceStartTimeoutError(
               `The GPU host did not start the container within ${Math.round(
-                quietWindowMs / 60_000
+                quietWindowMs / 60_000,
               )} min and reported no progress (last status: "${lastStatus}"). The GPU was released.`,
               instanceId,
-              "no_progress"
+              "no_progress",
             );
           }
         }
@@ -725,11 +822,15 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
     },
 
     async destroyInstance(instanceId) {
-      endpoints.delete(instanceId);      bootContext.delete(instanceId);      const api = await client();
+      endpoints.delete(instanceId);
+      bootContext.delete(instanceId);
+      const api = await client();
       await api.destroyInstance(instanceId);
     },
 
-    async listLabelledInstances(prefix: string): Promise<Array<{ instanceId: number; label: string }>> {
+    async listLabelledInstances(
+      prefix: string,
+    ): Promise<Array<{ instanceId: number; label: string }>> {
       const api = await client();
       const instances = await api.listInstances();
 
@@ -737,7 +838,7 @@ export function createVastComputeProvider(options: VastComputeProviderOptions): 
         .filter((instance) => typeof instance.id === "number")
         .map((instance) => ({ instanceId: instance.id as number, label: instance.label ?? "" }))
         .filter((instance) => instance.label.startsWith(prefix));
-    }
+    },
   };
 }
 
@@ -755,7 +856,7 @@ export { stripAnsi, summarizeBootLog } from "../../sessions/boot-log";
 export async function describeSilentServer(
   api: VastAiClient,
   instanceId: number,
-  _endpoint: string
+  _endpoint: string,
 ): Promise<string> {
   let logs: string | null = null;
   try {
@@ -789,6 +890,141 @@ function instanceStatus(instance: VastAiInstancePayload): string {
   return instance.actual_status ?? instance.cur_state ?? "unknown";
 }
 
+function normalizeLifecycleStatus(status: string | undefined): string | null {
+  if (!status) {
+    return null;
+  }
+
+  const normalized = status
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  return normalized.length > 0 ? normalized : null;
+}
+
+function isActiveLifecycleStatus(status: string | null): boolean {
+  return (
+    status !== null &&
+    ["running", "loading", "starting", "creating", "queued", "resuming"].includes(status)
+  );
+}
+
+function satisfiesOfferHardFilters(
+  offer: VastAiOfferPayload,
+  input: { gpuRamGb: number; diskGb: number; filters: GpuFilters | undefined },
+): boolean {
+  const { filters } = input;
+  if (typeof offer.gpu_ram === "number" && offer.gpu_ram < input.gpuRamGb * 1024) {
+    return false;
+  }
+  if (typeof offer.disk_space === "number" && offer.disk_space < input.diskGb) {
+    return false;
+  }
+  if (
+    filters?.maxHourlyMicroUsd !== null &&
+    filters?.maxHourlyMicroUsd !== undefined &&
+    typeof offer.dph_total === "number" &&
+    offer.dph_total > filters.maxHourlyMicroUsd / 1_000_000
+  ) {
+    return false;
+  }
+  if (
+    filters?.minReliability !== null &&
+    filters?.minReliability !== undefined &&
+    typeof offer.reliability2 === "number" &&
+    offer.reliability2 < filters.minReliability
+  ) {
+    return false;
+  }
+
+  const countries = (filters?.countries ?? []).map((country) => country.toUpperCase());
+  const country = readCountry(offer.geolocation);
+  if (country && countries.length > 0 && !countries.includes(country)) {
+    return false;
+  }
+
+  const machineIds = (filters?.datacenters ?? [])
+    .map(Number)
+    .filter((machineId) => Number.isFinite(machineId));
+  if (
+    typeof offer.machine_id === "number" &&
+    machineIds.length > 0 &&
+    !machineIds.includes(offer.machine_id)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function matchesWorkloadProfile(
+  summary: GpuPerformanceSummary,
+  profile: GpuWorkloadProfile,
+): boolean {
+  return (
+    summary.modelType === profile.modelType &&
+    summary.parameterBand === profile.parameterBand &&
+    summary.runtime === profile.runtime &&
+    summary.quantizationBand === profile.quantizationBand &&
+    summary.contextBand === profile.contextBand
+  );
+}
+
+function rankComparableThroughput(
+  offers: ComputeOffer[],
+  summaries: GpuPerformanceSummary[],
+  compareBase: (left: ComputeOffer, right: ComputeOffer) => number,
+): ComputeOffer[] {
+  const byMachineId = new Map<number, GpuPerformanceSummary>();
+  const ambiguousMachineIds = new Set<number>();
+  for (const summary of summaries) {
+    if (
+      !summary.rankingEligible ||
+      summary.sampleCount < 5 ||
+      summary.medianTokensPerMinute === null
+    ) {
+      continue;
+    }
+    if (byMachineId.has(summary.machineId)) {
+      ambiguousMachineIds.add(summary.machineId);
+      byMachineId.delete(summary.machineId);
+      continue;
+    }
+    if (!ambiguousMachineIds.has(summary.machineId)) {
+      byMachineId.set(summary.machineId, summary);
+    }
+  }
+
+  const sorted = [...offers].sort(compareBase);
+  const ranked: ComputeOffer[] = [];
+  for (let start = 0; start < sorted.length;) {
+    let end = start + 1;
+    while (end < sorted.length && compareBase(sorted[start]!, sorted[end]!) === 0) {
+      end += 1;
+    }
+
+    const group = sorted.slice(start, end);
+    const groupSummaries = group.map((offer) =>
+      offer.machineId === null ? undefined : byMachineId.get(offer.machineId),
+    );
+    if (group.length > 1 && groupSummaries.every((summary) => summary !== undefined)) {
+      group.sort(
+        (left, right) =>
+          (right.machineId === null
+            ? 0
+            : (byMachineId.get(right.machineId)?.medianTokensPerMinute ?? 0)) -
+          (left.machineId === null
+            ? 0
+            : (byMachineId.get(left.machineId)?.medianTokensPerMinute ?? 0)),
+      );
+    }
+    ranked.push(...group);
+    start = end;
+  }
+
+  return ranked;
+}
+
 /** Used when no plan resolver is wired (tests, or a very old composition root). */
 function fallbackVllmPlan(modelId: string): LaunchPlan {
   return {
@@ -802,11 +1038,11 @@ function fallbackVllmPlan(modelId: string): LaunchPlan {
       "--served-model-name",
       modelId,
       "--enforce-eager",
-      "--disable-log-requests"
+      "--disable-log-requests",
     ],
     env: {},
     gguf: false,
-    weightsGb: 0
+    weightsGb: 0,
   };
 }
 
@@ -816,7 +1052,5 @@ function fallbackVllmPlan(modelId: string): LaunchPlan {
  * would eat (`&`, `;`, spaces).
  */
 export function shellQuote(value: string): string {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)
-    ? value
-    : `'${value.replace(/'/g, `'\\''`)}'`;
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
